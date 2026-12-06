@@ -14,6 +14,7 @@ import math
 import pathlib
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import time
@@ -356,6 +357,56 @@ def query_walk(port, a,b,when,radius):
     return decode_walk(json.loads(raw),a,b,when,radius)
 
 
+def otp_ready(port, expected_stops):
+    """Probe the actual graph, not a logger's startup message."""
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/otp/gtfs/v1",
+        data=canonical({"query": "query { stops { gtfsId } }"}),
+        headers={"Content-Type": "application/json", "User-Agent": "SG-Journey-Data/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            raw = response.read(512 * 1024 + 1)
+    except (OSError, urllib.error.URLError):
+        return False  # server has not started accepting queries yet
+    require(len(raw) <= 512 * 1024, "OTP readiness response too large")
+    result = json.loads(raw)
+    require(not result.get("errors") and isinstance((result.get("data") or {}).get("stops"), list),
+            "OTP readiness GraphQL response was invalid")
+    actual = {row.get("gtfsId") for row in result["data"]["stops"]}
+    require(expected_stops <= actual, f"OTP ready but {len(expected_stops - actual)} expected boarding IDs missing")
+    return True
+
+
+def log_tail(path, maximum_bytes=16 * 1024):
+    """Bounded diagnostic text; only the local public-source OTP build log."""
+    with path.open("rb") as stream:
+        stream.seek(0, 2)
+        stream.seek(max(0, stream.tell() - maximum_bytes))
+        return stream.read(maximum_bytes).decode("utf-8", errors="replace").strip()
+
+
+def wait_for_otp(process, logfile, port, expected_stops, timeout_seconds,
+                 *, probe=otp_ready, clock=time.monotonic, sleep=time.sleep):
+    start = clock(); last_report = 0
+    try:
+        while True:
+            elapsed = clock() - start
+            code = process.poll()
+            require(code is None, f"OTP exited during startup (code {code}, {elapsed:.0f}s)")
+            require(elapsed < timeout_seconds, f"OTP did not become ready within {timeout_seconds}s")
+            if probe(port, expected_stops):
+                print(f"OTP graph ready after {clock() - start:.1f}s ({len(expected_stops)} expected boarding IDs)", flush=True)
+                return
+            if elapsed - last_report >= 60:
+                print(f"Waiting for OTP: {elapsed:.0f}s; last build output:\n{log_tail(logfile, 2048)}", flush=True)
+                last_report = elapsed
+            sleep(min(5, max(0, timeout_seconds - (clock() - start))))
+    except Exception:
+        print("OTP startup diagnostic (last 16 KiB):\n" + (log_tail(logfile) or "(no output)"), flush=True)
+        raise
+
+
 def validate_directory(path):
     m=json.loads((path/"manifest.json").read_bytes());require(m["schemaVersion"]==SCHEMA,"schema mismatch")
     require(set(m["assets"])==set(ASSETS),"asset names")
@@ -431,15 +482,16 @@ def build(args):
         require(sha(jar)==OTP_SHA,"OTP JAR digest mismatch")
         (work/"otp.jar").write_bytes(jar);(graph/"singapore.osm.pbf").write_bytes(osm);(graph/"rail.gtfs.zip").write_bytes(gtfs);(graph/"build-config.json").write_bytes(canonical(CONFIG))
         del jar,osm,gtfs
+        # Refuse an occupied port rather than accidentally querying another graph.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+            reservation.bind(("127.0.0.1", args.port))
+        expected_stops = {"1:" + n["stopID"] for n in nodes if n["kind"] == "platform"}
+        require(expected_stops, "no reviewed boarding stops to verify")
         logfile=work/"otp.log"
         with logfile.open("wb") as log:
             process=subprocess.Popen([args.java,"-XX:ActiveProcessorCount=4","-Xmx4G","-jar",str(work/"otp.jar"),"--build","--save","--serve","--bindAddress","127.0.0.1","--port",str(args.port),str(graph)],stdout=log,stderr=subprocess.STDOUT)
             try:
-                for _ in range(240):
-                    if process.poll() is not None:raise BuildError("OTP failed to start")
-                    if "Grizzly server running" in logfile.read_text(errors="replace"):break
-                    time.sleep(1)
-                else:raise BuildError("OTP start timed out")
+                wait_for_otp(process, logfile, args.port, expected_stops, args.startup_timeout)
                 when=dt.datetime.fromisoformat(service_date+"T12:00:00+08:00")
                 candidates=list(pairs(nodes,args.radius)); require(len(candidates)==len(set(candidates)),"duplicate transfer pair")
                 if args.sample_pairs:
@@ -476,11 +528,11 @@ def build(args):
 
 def main():
     ap=argparse.ArgumentParser(description=__doc__);sub=ap.add_subparsers(dest="command",required=True)
-    b=sub.add_parser("build");b.add_argument("--output",type=pathlib.Path,required=True);b.add_argument("--previous-manifest",type=pathlib.Path);b.add_argument("--rail-archive",type=pathlib.Path,help="Explicit compatible historical input, never publishable");b.add_argument("--osm",type=pathlib.Path);b.add_argument("--otp-jar",type=pathlib.Path);b.add_argument("--java",default="java");b.add_argument("--radius",type=int,default=500,choices=(300,500,800,1000));b.add_argument("--port",type=int,default=19121);b.add_argument("--sample-pairs",type=int,default=0,help="Deterministic research sample; never publishable")
+    b=sub.add_parser("build");b.add_argument("--output",type=pathlib.Path,required=True);b.add_argument("--previous-manifest",type=pathlib.Path);b.add_argument("--rail-archive",type=pathlib.Path,help="Explicit compatible historical input, never publishable");b.add_argument("--osm",type=pathlib.Path);b.add_argument("--otp-jar",type=pathlib.Path);b.add_argument("--java",default="java");b.add_argument("--radius",type=int,default=500,choices=(300,500,800,1000));b.add_argument("--port",type=int,default=19121);b.add_argument("--startup-timeout",type=int,default=600,help="Maximum seconds for OTP graph startup");b.add_argument("--sample-pairs",type=int,default=0,help="Deterministic research sample; never publishable")
     v=sub.add_parser("validate");v.add_argument("directory",type=pathlib.Path);v.add_argument("--for-publication",action="store_true")
     args=ap.parse_args()
     try:
-        if args.command=="build":require(args.sample_pairs>=0 and 1024<=args.port<=65535,"invalid build bounds");build(args)
+        if args.command=="build":require(args.sample_pairs>=0 and 1024<=args.port<=65535 and 60<=args.startup_timeout<=900,"invalid build bounds");build(args)
         else:
             m=validate_directory(args.directory)
             if args.for_publication:require(m["publicationCandidate"],"sample/historical input cannot publish")
