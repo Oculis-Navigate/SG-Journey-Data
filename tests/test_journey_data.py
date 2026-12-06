@@ -90,6 +90,40 @@ class Tests(unittest.TestCase):
         broken=json.loads(geo);broken["metadata"]["stage1_sha256"]="bad"
         with self.assertRaisesRegex(j.BuildError,"lineage"):j.rail_nodes(manifest,{**assets,"stage2-exits.geojson":j.canonical(broken)},gtfs)
 
+    def test_otp_startup_uses_query_not_log_and_reports_failures(self):
+        class Process:
+            def __init__(self, code=None): self.code = code
+            def poll(self): return self.code
+        with tempfile.TemporaryDirectory() as d:
+            log=pathlib.Path(d)/"otp.log";log.write_text("building street graph\n")
+            elapsed=[0];calls=[]
+            def probe(port, ids):
+                calls.append((port,ids));return len(calls)==3
+            def sleep(seconds):elapsed[0]+=seconds
+            j.wait_for_otp(Process(),log,19121,{"1:A"},60,probe=probe,clock=lambda:elapsed[0],sleep=sleep)
+            self.assertEqual(len(calls),3);self.assertEqual(elapsed[0],10)
+            with patch("builtins.print") as printed:
+                with self.assertRaisesRegex(j.BuildError,"code 17"):
+                    j.wait_for_otp(Process(17),log,19121,{"1:A"},60,probe=probe,clock=lambda:elapsed[0],sleep=sleep)
+                self.assertIn("building street graph",str(printed.call_args_list))
+            with patch("builtins.print") as printed:
+                with self.assertRaisesRegex(j.BuildError,"within 60s"):
+                    j.wait_for_otp(Process(),log,19121,{"1:A"},60,probe=lambda *_:False,clock=lambda:elapsed[0],sleep=sleep)
+                self.assertIn("building street graph",str(printed.call_args_list))
+            log.write_bytes(b"x"*20000+b"last line")
+            self.assertLessEqual(len(j.log_tail(log).encode()),16384);self.assertTrue(j.log_tail(log).endswith("last line"))
+    def test_otp_readiness_checks_boarding_ids(self):
+        class Response:
+            def __init__(self,payload):self.payload=j.canonical(payload)
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+            def read(self,limit):return self.payload
+        with patch("urllib.request.urlopen",return_value=Response({"data":{"stops":[{"gtfsId":"1:A"}]}})):
+            self.assertTrue(j.otp_ready(19121,{"1:A"}))
+            with self.assertRaisesRegex(j.BuildError,"expected boarding IDs missing"):j.otp_ready(19121,{"1:B"})
+        with patch("urllib.request.urlopen",side_effect=OSError("not ready")):
+            self.assertFalse(j.otp_ready(19121,{"1:A"}))
+
     def test_manifest_hash_coverage_and_candidate_gate(self):
         with tempfile.TemporaryDirectory() as d:
             p=pathlib.Path(d);inputs={"walkingRadiusMetres":500,"sampleLimit":1,"historicalRailArchive":True}
