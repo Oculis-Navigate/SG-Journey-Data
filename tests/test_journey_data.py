@@ -71,13 +71,22 @@ class Tests(unittest.TestCase):
 
     def test_rail_exact_archive_and_entrance_lineage(self):
         buffer=io.BytesIO()
-        with zipfile.ZipFile(buffer,"w") as z:z.writestr("stops.txt","stop_id,location_type,stop_lat,stop_lon\nA_A,0,1.3,103.8\n")
+        with zipfile.ZipFile(buffer,"w") as z:
+            z.writestr("stops.txt","stop_id,stop_name,location_type,stop_lat,stop_lon\nA_A,A,0,1.3,103.8\n")
+            z.writestr("routes.txt","route_id,route_short_name,route_type\nR,NS,1\n")
+            z.writestr("trips.txt","trip_id,route_id\nT,R\n")
+            z.writestr("stop_times.txt","trip_id,stop_id\nT,A_A\n")
         gtfs=buffer.getvalue()
         raw=j.canonical({"schema_version":1,"publication_allowed":True,"status":"complete","gtfs":{"service_date":"2026-12-02","source_zip_sha256":j.sha(gtfs)},"stations":[{"id":"alpha","exits":[{"id":"A","label":"A","operating_status":"not_stated","operating_hours":[]}],"gtfs_matches":[{"child_stop_ids":["A_A"]}]}]})
         geo=j.canonical({"type":"FeatureCollection","metadata":{"schema_version":1,"status":"complete","stage1_sha256":j.sha(j.compact_json_bytes(raw)),"feature_count":1},"features":[{"properties":{"station_id":"alpha","exit_id":"A","label":"A"},"geometry":{"type":"Point","coordinates":[103.8,1.3]}}]})
         assets={"stage1-stations.json":raw,"stage2-exits.geojson":geo};manifest=j.canonical({"service_date":"2026-12-02"})
         nodes,_=j.rail_nodes(manifest,assets,gtfs);self.assertEqual(len(nodes),2)
-        with self.assertRaisesRegex(j.BuildError,"GTFS ZIP"):j.rail_nodes(manifest,assets,gtfs+b"new")
+        with self.assertRaisesRegex(j.BuildError,"physical network"):j.rail_nodes(manifest,assets,gtfs+b"new")
+        # Add a manifest-bound fingerprint for forward compatibility. Same
+        # physical network in a differently packaged timetable is accepted.
+        inventory=json.loads(raw);inventory["gtfs"]["network_fingerprint"]=j.fingerprint_archive(gtfs)
+        compatible_raw=j.canonical(inventory);compatible_geo=json.loads(geo);compatible_geo["metadata"]["stage1_sha256"]=j.sha(j.compact_json_bytes(compatible_raw))
+        self.assertEqual(j.rail_nodes(manifest,{"stage1-stations.json":compatible_raw,"stage2-exits.geojson":j.canonical(compatible_geo)},gtfs+b"new")[0],nodes)
         broken=json.loads(geo);broken["metadata"]["stage1_sha256"]="bad"
         with self.assertRaisesRegex(j.BuildError,"lineage"):j.rail_nodes(manifest,{**assets,"stage2-exits.geojson":j.canonical(broken)},gtfs)
 

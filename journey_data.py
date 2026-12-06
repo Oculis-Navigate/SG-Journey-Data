@@ -21,7 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from dataclasses import dataclass
+from rail_network import fingerprint_archive, fingerprint_valid, LEGACY_BINDINGS
 
 BROKER = "https://oculis-bus.oculis-dev.workers.dev"
 RAIL_REPO = "Oculis-Navigate/SG-Rail-Data"
@@ -238,7 +238,12 @@ def rail_release():
 def rail_nodes(manifest_raw, assets, gtfs):
     manifest=json.loads(manifest_raw);raw=assets["stage1-stations.json"];inventory=json.loads(raw);geo=json.loads(assets["stage2-exits.geojson"])
     require(inventory.get("schema_version")==1 and inventory.get("publication_allowed") is True and inventory.get("status")=="complete" and inventory["gtfs"]["service_date"]==manifest["service_date"],"rail inventory not approved")
-    require(inventory["gtfs"].get("source_zip_sha256")==sha(gtfs),"GTFS ZIP is newer/different than published SG-Rail-Data aliases; retain last compatible generation")
+    reviewed_sha = inventory["gtfs"].get("source_zip_sha256")
+    legacy = LEGACY_BINDINGS.get(reviewed_sha)
+    expected = inventory["gtfs"].get("network_fingerprint") or legacy
+    network = fingerprint_archive(gtfs)
+    require(expected is None or (fingerprint_valid(expected) and (legacy is None or legacy==expected)),"invalid reviewed network fingerprint")
+    require(network==expected if expected is not None else reviewed_sha==sha(gtfs),"GTFS physical network differs from reviewed SG-Rail-Data aliases; retain last compatible generation")
     meta=geo["metadata"]
     require(geo["type"]=="FeatureCollection" and meta["schema_version"]==1 and meta["status"]=="complete" and meta["stage1_sha256"]==sha(compact_json_bytes(raw)) and meta["feature_count"]==len(geo["features"]),"station/entrance lineage mismatch")
     exits={};aliases={}
@@ -400,6 +405,15 @@ def build(args):
     else:gtfs,_=get(BROKER+"/rail/schedule",16*1024*1024)
     # Fail cheaply on incompatible train inputs before acquiring all Bus pages/graph.
     rail,service_date=rail_nodes(manifest_raw,rail_assets,gtfs)
+    rail_network = fingerprint_archive(gtfs)
+    rail_schedule_sha = sha(gtfs)
+    # Geometry is stable across schedules. Use a reference noon within the
+    # acquired feed's validity for any required graph build.
+    with zipfile.ZipFile(io.BytesIO(gtfs)) as z:
+        if "feed_info.txt" in z.namelist():
+            info = next(csv.DictReader(io.TextIOWrapper(z.open("feed_info.txt"),encoding="utf-8-sig")))
+            start = info.get("feed_start_date", "")
+            if start: service_date = max(service_date, dt.datetime.strptime(start,"%Y%m%d").date().isoformat())
     stops,stops_at=page_rows("stops",20000);calls,calls_at=page_rows("routes",100000);services,services_at=page_rows("services",5000)
     bus,grouped,profiles=bus_snapshot(stops,calls,services)
     buses=[{"id":"bus:"+s["BusStopCode"],"kind":"bus","stopCode":s["BusStopCode"],"coordinate":coord(s["Latitude"],s["Longitude"])} for s in bus["stops"]]
@@ -409,7 +423,7 @@ def build(args):
     with tempfile.TemporaryDirectory(prefix="sg-journey-build-") as name:
         work=pathlib.Path(name);graph=work/"graph";graph.mkdir()
         osm=args.osm.read_bytes() if args.osm else get(OSM_URL,100*1024*1024)[0]
-        inputs={"builderSHA256":sha(pathlib.Path(__file__).read_bytes()),"busSourceSHA256":sha(canonical(bus)),"railRelease":tag,"railManifestSHA256":sha(manifest_raw),"railScheduleSHA256":sha(gtfs),"osmSHA256":sha(osm),"otpSHA256":OTP_SHA,"otpBuildConfigSHA256":sha(canonical(CONFIG)),"walkingRadiusMetres":args.radius,"walkDate":service_date,"sampleLimit":args.sample_pairs,"historicalRailArchive":args.rail_archive is not None}
+        inputs={"builderSHA256":sha(pathlib.Path(__file__).read_bytes()+pathlib.Path(__file__).with_name("rail_network.py").read_bytes()),"busSourceSHA256":sha(canonical(bus)),"railRelease":tag,"railManifestSHA256":sha(manifest_raw),"railNetworkFingerprint":rail_network,"osmSHA256":sha(osm),"otpSHA256":OTP_SHA,"otpBuildConfigSHA256":sha(canonical(CONFIG)),"walkingRadiusMetres":args.radius,"sampleLimit":args.sample_pairs,"historicalRailArchive":args.rail_archive is not None}
         generation=sha(canonical(inputs))
         if args.previous_manifest and json.loads(args.previous_manifest.read_bytes()).get("generationID")==generation:
             print("UNCHANGED: no new generation",flush=True);return
@@ -453,7 +467,7 @@ def build(args):
             files={}
             for file,payload in payloads.items():
                 raw=canonical(payload);(staging/file).write_bytes(raw);files[file]={"sha256":sha(raw),"bytes":len(raw)}
-            m={"schemaVersion":SCHEMA,"generationID":generation,"inputs":inputs,"assets":files,"coverage":{"nodes":len(nodes),"walkingPairs":len(candidates),"walkingEdges":len(accepted),"unavailableWalking":dict(failures),"busTiming":timing_counts},"oldestBusPageAt":dt.datetime.fromtimestamp(min(stops_at,calls_at,services_at),dt.timezone.utc).isoformat(),"createdAt":dt.datetime.now(dt.timezone.utc).isoformat(),"publicationCandidate":not args.sample_pairs and not args.rail_archive,"attribution":["LTA DataMall","SG-Rail-Data","© OpenStreetMap contributors (ODbL)","BBBike extract","OpenTripPlanner 2.8.1"],"limits":["Modelled timing; not actual vehicle schedules or physical accessibility.","Directed outdoor transfer radius is a search bound.","Distinct coincident platforms may be unavailable.","Retiming, opening hours and live operations must be checked at use."]}
+            m={"schemaVersion":SCHEMA,"generationID":generation,"inputs":inputs,"buildRailScheduleSHA256":rail_schedule_sha,"walkDate":service_date,"assets":files,"coverage":{"nodes":len(nodes),"walkingPairs":len(candidates),"walkingEdges":len(accepted),"unavailableWalking":dict(failures),"busTiming":timing_counts},"oldestBusPageAt":dt.datetime.fromtimestamp(min(stops_at,calls_at,services_at),dt.timezone.utc).isoformat(),"createdAt":dt.datetime.now(dt.timezone.utc).isoformat(),"publicationCandidate":not args.sample_pairs and not args.rail_archive,"attribution":["LTA DataMall","SG-Rail-Data","© OpenStreetMap contributors (ODbL)","BBBike extract","OpenTripPlanner 2.8.1"],"limits":["Modelled timing; not actual vehicle schedules or physical accessibility.","Directed outdoor transfer radius is a search bound.","Distinct coincident platforms may be unavailable.","Retiming, opening hours and live operations must be checked at use."]}
             (staging/"manifest.json").write_bytes(canonical(m));validate_directory(staging);staging.rename(args.output)
             print(f"Built {generation[:12]}: {len(accepted)} paths, {dict(failures)}, {sum(x['bytes'] for x in files.values())} bytes",flush=True)
         finally:
