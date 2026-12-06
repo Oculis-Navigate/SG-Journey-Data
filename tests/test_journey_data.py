@@ -1,0 +1,100 @@
+import datetime as dt
+import io
+import json
+import pathlib
+import tempfile
+import unittest
+import zipfile
+from unittest.mock import patch
+
+import journey_data as j
+
+
+def call(seq, code, km, first, last):
+    row = {"Operator":"X", "ServiceNo":"10", "Direction":1, "StopSequence":seq,"BusStopCode":code,"Distance":km}
+    for day in ("WD","SAT","SUN"):
+        row[day+"_FirstBus"],row[day+"_LastBus"]=first,last
+    return row
+
+
+def encode_polyline(points):
+    out=[];prev=[0,0]
+    for point in points:
+        for i,x in enumerate(point):
+            val=round(x*100000);delta=val-prev[i];prev[i]=val
+            n=~(delta<<1) if delta<0 else delta<<1
+            while n>=32:out.append(chr((n&31|32)+63));n>>=5
+            out.append(chr(n+63))
+    return ''.join(out)
+
+
+class Tests(unittest.TestCase):
+    def test_zero_negative_midnight_and_gap(self):
+        a,b,c,d=[call(i+1,str(10001+i),km,f,l) for i,(km,f,l) in enumerate([(0,"0500","2300"),(.2,"0501","2302"),(.4,"0501","2302"),(.6,"0503","2304")])]
+        self.assertEqual(j.running([a,b,c,d],0,3,"WD",[]),[210,60,"firstLast"])
+        self.assertEqual(j.running([a,b,c,d],1,2,"WD",[])[2],"neighbouringInterval")
+        self.assertEqual(j.clocks([call(1,"10001",0,"0500","2400"),call(2,"10002",.2,"0500","0001")],"WD"),[60])
+        self.assertIsNone(j.running([call(1,"10001",0,"0502","2302"),call(2,"10002",.2,"0500","2300")],0,1,"WD",[]))
+        self.assertIsNone(j.running([a,c],0,1,"WD",[12,15,20]))
+        self.assertEqual(j.running([call(1,"10001",0,"0502","2300"),call(2,"10002",.2,"0500","2301")],0,1,"WD",[])[2],"singleClock")
+
+    def test_bus_snapshot_stable_and_no_missing_day_or_gap_invention(self):
+        stops=[{"BusStopCode":s,"Description":s,"Latitude":1.3,"Longitude":103.8} for s in ("10001","10002")]
+        service={"Operator":"X","ServiceNo":"10","Direction":1}
+        calls=[call(1,"10001",0,"0500","2300"),call(2,"10002",.5,"0503","2303"),call(4,"10001",.6,"0504","2304")]
+        calls[0]["SAT_FirstBus"]="-"
+        a,g,p=j.bus_snapshot(stops,calls,[service]);b,_,_=j.bus_snapshot(stops[::-1],calls[::-1],[service]);self.assertEqual(j.sha(j.canonical(a)),j.sha(j.canonical(b)))
+        prior,counts=j.bus_priors(g,p);route=prior["routes"][0]
+        self.assertEqual(route["calls"],[[1,"10001"],[2,"10002"],[4,"10001"]]);self.assertEqual(route["days"]["WD"][0][0],180)
+        self.assertIsNone(route["days"]["WD"][1]);self.assertIsNone(route["days"]["SAT"][0]);self.assertEqual(counts["WD/unavailable"],1)
+        with self.assertRaises(j.BuildError):j.bus_snapshot(stops,calls+[calls[0]],[service])
+
+    def test_directed_pair_domain(self):
+        nodes=[{"id":"bus:a","kind":"bus","coordinate":[1.3,103.8]}, {"id":"bus:b","kind":"bus","coordinate":[1.301,103.8]},
+               {"id":"entrance:s/A","kind":"entrance","station":"s","coordinate":[1.302,103.8]},
+               {"id":"platform:s/1","kind":"platform","station":"s","coordinate":[1.302,103.8]},
+               {"id":"platform:s/2","kind":"platform","station":"s","coordinate":[1.302,103.8]},
+               {"id":"bus:far","kind":"bus","coordinate":[1.32,103.8]}]
+        pairs=set(j.pairs(nodes,500));self.assertIn((0,1),pairs);self.assertIn((1,0),pairs);self.assertIn((0,2),pairs);self.assertNotIn((0,3),pairs)
+        self.assertIn((2,3),pairs);self.assertIn((3,4),pairs);self.assertNotIn((0,5),pairs);self.assertNotIn((0,0),pairs)
+
+    def test_walk_decode_checks_actual_id_geometry_and_positive_duration(self):
+        a={"kind":"entrance","coordinate":[1.3,103.8]};b={"kind":"platform","stopID":"X_A","coordinate":[1.301,103.8]}
+        when=dt.datetime(2026,12,2,9,tzinfo=j.SGT);start=int(when.timestamp()*1000)
+        leg={"mode":"WALK","distance":120.1,"duration":140.4,"startTime":start,"endTime":start+140400,
+             "from":{"lat":1.3,"lon":103.8,"stop":None},"to":{"lat":1.301,"lon":103.8,"stop":{"gtfsId":"1:X_A"}},"legGeometry":{"points":encode_polyline([a["coordinate"],b["coordinate"]])}}
+        payload={"data":{"planConnection":{"edges":[{"node":{"legs":[leg]}}]}}}
+        self.assertEqual(j.decode_walk(payload,a,b,when,500),([121,141,0.0,0.0],None))
+        leg["to"]["stop"]["gtfsId"]="1:X_B";self.assertEqual(j.decode_walk(payload,a,b,when,500),(None,"endpointMismatch"))
+        leg["duration"]=0;self.assertEqual(j.decode_walk(payload,a,b,when,500),(None,"invalidPath"))
+        with self.assertRaises(j.BuildError):j.decode_walk({"errors":[{}]},a,b,when,500)
+
+    def test_rail_exact_archive_and_entrance_lineage(self):
+        buffer=io.BytesIO()
+        with zipfile.ZipFile(buffer,"w") as z:z.writestr("stops.txt","stop_id,location_type,stop_lat,stop_lon\nA_A,0,1.3,103.8\n")
+        gtfs=buffer.getvalue()
+        raw=j.canonical({"schema_version":1,"publication_allowed":True,"status":"complete","gtfs":{"service_date":"2026-12-02","source_zip_sha256":j.sha(gtfs)},"stations":[{"id":"alpha","exits":[{"id":"A","label":"A","operating_status":"not_stated","operating_hours":[]}],"gtfs_matches":[{"child_stop_ids":["A_A"]}]}]})
+        geo=j.canonical({"type":"FeatureCollection","metadata":{"schema_version":1,"status":"complete","stage1_sha256":j.sha(j.compact_json_bytes(raw)),"feature_count":1},"features":[{"properties":{"station_id":"alpha","exit_id":"A","label":"A"},"geometry":{"type":"Point","coordinates":[103.8,1.3]}}]})
+        assets={"stage1-stations.json":raw,"stage2-exits.geojson":geo};manifest=j.canonical({"service_date":"2026-12-02"})
+        nodes,_=j.rail_nodes(manifest,assets,gtfs);self.assertEqual(len(nodes),2)
+        with self.assertRaisesRegex(j.BuildError,"GTFS ZIP"):j.rail_nodes(manifest,assets,gtfs+b"new")
+        broken=json.loads(geo);broken["metadata"]["stage1_sha256"]="bad"
+        with self.assertRaisesRegex(j.BuildError,"lineage"):j.rail_nodes(manifest,{**assets,"stage2-exits.geojson":j.canonical(broken)},gtfs)
+
+    def test_manifest_hash_coverage_and_candidate_gate(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d);inputs={"walkingRadiusMetres":500,"sampleLimit":1,"historicalRailArchive":True}
+            nodes=[{"id":"bus:10001","kind":"bus","stopCode":"10001","coordinate":[1.3,103.8]}, {"id":"bus:10002","kind":"bus","stopCode":"10002","coordinate":[1.301,103.8]}]
+            bus={"schemaVersion":1,"routes":[{"route":"X:10:1","calls":[[1,"10001"],[2,"10002"]],"days":{"WD":[[60,60,"firstLast"]],"SAT":[None],"SUN":[None]}}]}
+            payload={"nodes.json":nodes,"transfer-costs.json":{"schemaVersion":1,"edges":[[0,1,120,120,0,0]]},"bus-running-times.json":bus}
+            files={}
+            for k,v in payload.items():raw=j.canonical(v);(p/k).write_bytes(raw);files[k]={"bytes":len(raw),"sha256":j.sha(raw)}
+            m={"schemaVersion":1,"inputs":inputs,"generationID":j.sha(j.canonical(inputs)),"publicationCandidate":False,"assets":files,"coverage":{"nodes":2,"walkingPairs":1,"walkingEdges":1,"unavailableWalking":{},"busTiming":{"WD/firstLast":1,"SAT/unavailable":1,"SUN/unavailable":1}}}
+            (p/"manifest.json").write_bytes(j.canonical(m));self.assertEqual(j.validate_directory(p)["publicationCandidate"],False)
+            bad=dict(m,publicationCandidate=True);(p/"manifest.json").write_bytes(j.canonical(bad))
+            with self.assertRaisesRegex(j.BuildError,"publication provenance"):j.validate_directory(p)
+            (p/"manifest.json").write_bytes(j.canonical(m));(p/"nodes.json").write_bytes(b"[]")
+            with self.assertRaises(j.BuildError):j.validate_directory(p)
+
+
+if __name__ == "__main__":unittest.main()

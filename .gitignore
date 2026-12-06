@@ -1,0 +1,11 @@
+# Source downloads, generated candidates and graph are disposable build inputs.
+__pycache__/
+*.pyc
+.venv/
+.work/
+out/
+*.osm.pbf
+*.gtfs.zip
+*.jar
+.env
+.env.*

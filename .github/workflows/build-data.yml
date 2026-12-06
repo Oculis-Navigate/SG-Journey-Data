@@ -1,0 +1,80 @@
+name: Build Journey data
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish full compatible derived generation (requires rights approval)
+        type: boolean
+        required: true
+        default: false
+  schedule:
+    - cron: '17 20 * * 0'
+permissions:
+  contents: read
+concurrency:
+  group: journey-data-generation
+  cancel-in-progress: false
+jobs:
+  build:
+    # Keep automatic runs opt-in until source rights/model/coverage are reviewed.
+    if: github.event_name == 'workflow_dispatch' || vars.SG_JOURNEY_AUTO_BUILD == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: python3 -m unittest discover -s tests -v
+      - name: Find previous complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/previous"
+          tag=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName')
+          if [[ -n "$tag" ]]; then
+            gh release download "$tag" --pattern manifest.json --dir "$RUNNER_TEMP/previous"
+          fi
+      - name: Generate changed inputs only
+        id: generation
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ -f "$RUNNER_TEMP/previous/manifest.json" ]]; then
+            args+=(--previous-manifest "$RUNNER_TEMP/previous/manifest.json")
+          fi
+          python3 journey_data.py build --output "$RUNNER_TEMP/candidate" "${args[@]}"
+          if [[ ! -d "$RUNNER_TEMP/candidate" ]]; then
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 journey_data.py validate "$RUNNER_TEMP/candidate" --for-publication
+          echo 'changed=true' >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
+          import json, os, pathlib
+          m = json.loads((pathlib.Path(os.environ['RUNNER_TEMP'])/'candidate/manifest.json').read_bytes())
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write('## Journey data candidate\n\n```json\n'+json.dumps(m,indent=2)+'\n```\n')
+          PY
+      - name: Publish immutable derived release
+        if: steps.generation.outputs.changed == 'true' && vars.SG_JOURNEY_PUBLICATION_APPROVED == 'true' && ((github.event_name == 'workflow_dispatch' && inputs.publish) || (github.event_name == 'schedule' && vars.SG_JOURNEY_AUTO_PUBLISH == 'true'))
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 journey_data.py validate "$RUNNER_TEMP/candidate" --for-publication
+          id=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["generationID"])' "$RUNNER_TEMP/candidate/manifest.json")
+          gh release create "data-$id" --target "$GITHUB_SHA" --title "Journey data ${id:0:12}" --notes 'Source-bound modelled transfer costs and bus running-time priors. Not a bus timetable or verified accessible path. See manifest.json for generation inputs, limits and attribution.' --latest \
+            "$RUNNER_TEMP/candidate/manifest.json" "$RUNNER_TEMP/candidate/nodes.json" "$RUNNER_TEMP/candidate/transfer-costs.json" "$RUNNER_TEMP/candidate/bus-running-times.json"
+      - name: Remove scratch
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/previous"
