@@ -9,14 +9,14 @@ Reproducible preprocessing for Oculis Journey. This repository generates **publi
 | Existing Oculis LTA broker | BusStops, BusRoutes, BusServices and authenticated Rail GTFS bytes; key stays on the Worker |
 | [SG-Rail-Data](https://github.com/Oculis-Navigate/SG-Rail-Data) | Reviewed canonical stations/entrances and exact GTFS alias generation |
 | [BBBike Singapore](https://download.bbbike.org/osm/bbbike/Singapore/) | OSM pedestrian network (© OpenStreetMap contributors) |
-| [OpenTripPlanner 2.8.1](https://www.opentripplanner.org/) | Local build-time directed walking queries; SHA-256-pinned Maven artifact |
+| [OpenTripPlanner 2.9.0](https://www.opentripplanner.org/) | Local build-time directed walking queries; SHA-256-pinned Maven artifact |
 | Oculis native app | Future compatible artifact loader, unified route-round search, actual clock/transfer revalidation and live refinements |
 
-No source archives, OTP graph, Java runtime or generated payloads are committed to Git. The graph is built in temporary storage for preprocessing and discarded. Operational OTP hosting for dynamic start/end walking is a separate task.
+No source archives, OTP graph, Java runtime or generated payloads are committed to Git. The graph is built in temporary storage for preprocessing and discarded. OTP 2.9.0 includes the upstream [turn-restriction graph-size fix](https://github.com/opentripplanner/OpenTripPlanner/pull/6908) for the [2.8.x build stall](https://github.com/opentripplanner/OpenTripPlanner/issues/6896) observed in Actions. The first fixed stable version is pinned with its SHA-256; the 2.10.0 alternative was tested but changes walking coverage more substantially (see REVIEW.md). Operational OTP hosting for dynamic start/end walking is a separate task; existing 2.8.1 graphs and benchmark results are not interchangeable with the new model.
 
 ## Build locally
 
-Requirements: Python 3.9+ (standard library only), Java 21, network access to the fixed public sources above and up to 4 GiB Java heap. Use an owned temporary output directory, not the application repository or a current production graph.
+Requirements: Python 3.9+ (standard library only), Java 25, network access to the fixed public sources above and up to 4 GiB Java heap. Use an owned temporary output directory, not the application repository or a current production graph.
 
 ```sh
 python3 -m unittest discover -s tests -v
@@ -63,4 +63,4 @@ No public network polling of live arrival predictions, no personal origin/destin
 
 ## Current qualification and limitations
 
-See [REVIEW.md](REVIEW.md) for the actual executed source/build evidence. Current LTA Train ZIP differs from the 24 November SG-Rail-Data reviewed ZIP but has an identical physical fingerprint. Automatic compatibility is implemented and the complete current-source build passed local structural validation. Publication still requires rights/model/coverage approval and remote access; no release is published. Historical and current modelled costs are not physical passenger qualification. GitHub Actions have not been executed in the new remote repository. The native solver and app-side updater still need integration; do not claim multi-bus operational support from these generated artifacts.
+See [REVIEW.md](REVIEW.md) for the actual executed source/build evidence. Current LTA Train ZIP differs from the 24 November SG-Rail-Data reviewed ZIP but has an identical physical fingerprint. Automatic compatibility is implemented and the complete current-source build passed local structural validation. Publication still requires rights/model/coverage approval and remote access; no release is published. Historical and current modelled costs are not physical passenger qualification. The first two GitHub read-only candidate builds failed during OTP 2.8.1 graph startup; the second log identifies turn-restriction processing as the last reported graph-build stage. The 2.9.0 / Java 25 replacement passed a full current-source Linux ARM64 container build and unchanged-source recheck. GitHub's own AMD64 runner must still complete a read-only candidate after the fix is merged. The native solver and app-side updater still need integration; do not claim multi-bus operational support from these generated artifacts.

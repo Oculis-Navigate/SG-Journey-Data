@@ -10,10 +10,10 @@ runs:
     - uses: actions/setup-python@v5
       with:
         python-version: '3.12'
-    - uses: actions/setup-java@v4
+    - uses: actions/setup-java@v5
       with:
         distribution: temurin
-        java-version: '21'
+        java-version: '25'
     - shell: bash
       run: python3 -m unittest discover -s tests -v
     - name: Find previous complete release

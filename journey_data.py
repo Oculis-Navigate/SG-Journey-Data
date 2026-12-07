@@ -27,8 +27,10 @@ from rail_network import fingerprint_archive, fingerprint_valid, LEGACY_BINDINGS
 BROKER = "https://oculis-bus.oculis-dev.workers.dev"
 RAIL_REPO = "Oculis-Navigate/SG-Rail-Data"
 OSM_URL = "https://download.bbbike.org/osm/bbbike/Singapore/Singapore.osm.pbf"
-OTP_URL = "https://repo.maven.apache.org/maven2/org/opentripplanner/otp-shaded/2.8.1/otp-shaded-2.8.1.jar"
-OTP_SHA = "8ddd736db68846c5d40797d62a6a76dde5d9e6076f23b711311fb8c5b0082749"
+# OTP 2.8.x can stall expanding turn restrictions (upstream #6896, fixed by #6908).
+OTP_VERSION = "2.9.0"
+OTP_URL = f"https://repo.maven.apache.org/maven2/org/opentripplanner/otp-shaded/{OTP_VERSION}/otp-shaded-{OTP_VERSION}.jar"
+OTP_SHA = "6bcd699f9a5d3f4f1ef213aa9a629ac2e808fb771fef3ba137df6c8e56f6b9ff"
 CONFIG = {"gtfsDefaults": {"blockBasedInterlining": False}}
 SCHEMA = 1
 REFERENCE_TTL = 604800
@@ -519,7 +521,7 @@ def build(args):
             files={}
             for file,payload in payloads.items():
                 raw=canonical(payload);(staging/file).write_bytes(raw);files[file]={"sha256":sha(raw),"bytes":len(raw)}
-            m={"schemaVersion":SCHEMA,"generationID":generation,"inputs":inputs,"buildRailScheduleSHA256":rail_schedule_sha,"walkDate":service_date,"assets":files,"coverage":{"nodes":len(nodes),"walkingPairs":len(candidates),"walkingEdges":len(accepted),"unavailableWalking":dict(failures),"busTiming":timing_counts},"oldestBusPageAt":dt.datetime.fromtimestamp(min(stops_at,calls_at,services_at),dt.timezone.utc).isoformat(),"createdAt":dt.datetime.now(dt.timezone.utc).isoformat(),"publicationCandidate":not args.sample_pairs and not args.rail_archive,"attribution":["LTA DataMall","SG-Rail-Data","© OpenStreetMap contributors (ODbL)","BBBike extract","OpenTripPlanner 2.8.1"],"limits":["Modelled timing; not actual vehicle schedules or physical accessibility.","Directed outdoor transfer radius is a search bound.","Distinct coincident platforms may be unavailable.","Retiming, opening hours and live operations must be checked at use."]}
+            m={"schemaVersion":SCHEMA,"generationID":generation,"inputs":inputs,"buildRailScheduleSHA256":rail_schedule_sha,"walkDate":service_date,"assets":files,"coverage":{"nodes":len(nodes),"walkingPairs":len(candidates),"walkingEdges":len(accepted),"unavailableWalking":dict(failures),"busTiming":timing_counts},"oldestBusPageAt":dt.datetime.fromtimestamp(min(stops_at,calls_at,services_at),dt.timezone.utc).isoformat(),"createdAt":dt.datetime.now(dt.timezone.utc).isoformat(),"publicationCandidate":not args.sample_pairs and not args.rail_archive,"attribution":["LTA DataMall","SG-Rail-Data","© OpenStreetMap contributors (ODbL)","BBBike extract",f"OpenTripPlanner {OTP_VERSION}"],"limits":["Modelled timing; not actual vehicle schedules or physical accessibility.","Directed outdoor transfer radius is a search bound.","Distinct coincident platforms may be unavailable.","Retiming, opening hours and live operations must be checked at use."]}
             (staging/"manifest.json").write_bytes(canonical(m));validate_directory(staging);staging.rename(args.output)
             print(f"Built {generation[:12]}: {len(accepted)} paths, {dict(failures)}, {sum(x['bytes'] for x in files.values())} bytes",flush=True)
         finally:
