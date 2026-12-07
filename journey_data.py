@@ -15,6 +15,7 @@ import pathlib
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
 import time
@@ -23,6 +24,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from rail_network import fingerprint_archive, fingerprint_valid, LEGACY_BINDINGS
+import station_timing
 
 BROKER = "https://oculis-bus.oculis-dev.workers.dev"
 RAIL_REPO = "Oculis-Navigate/SG-Rail-Data"
@@ -139,6 +141,26 @@ def bus_snapshot(stops, calls, services):
     data = {"stops":sorted(stops,key=lambda s:s["BusStopCode"]),"calls":sorted(calls,key=lambda c:(routekey(c),c["StopSequence"])),"services":sorted(services,key=routekey)}
     for rows in grouped.values(): rows.sort(key=lambda c:c["StopSequence"])
     return data, grouped, profile
+
+
+def bus_routing_fingerprint(bus):
+    """Cross-language, routing-relevant identity (not fetch time or display text).
+
+    Length-prefixed UTF-8 fields; numbers are IEEE-754 binary64 big-endian hex.
+    Missing/empty hours and frequency both mean unavailable in native routing.
+    """
+    algorithm = "bus-routing-v1"
+    def record(kind, fields):
+        values = [(v or "").encode("utf-8") for v in fields]
+        return kind.encode() + b"".join(str(len(v)).encode()+b":"+v for v in values)+b"\n"
+    def number(value):return "" if value is None else struct.pack(">d",float(value) or 0.0).hex()
+    stops = [record("S",[s["BusStopCode"],number(s["Latitude"]),number(s["Longitude"])]) for s in bus["stops"]]
+    calls = [record("C",[routekey(c),str(c["StopSequence"]),c["BusStopCode"],number(c.get("Distance"))]+[c.get(day+"_"+part) for day in ("WD","SAT","SUN") for part in ("FirstBus","LastBus")]) for c in bus["calls"]]
+    profiles = [record("P",[routekey(p)]+[p.get(k) for k in ("OriginCode","DestinationCode","AM_Peak_Freq","AM_Offpeak_Freq","PM_Peak_Freq","PM_Offpeak_Freq")]) for p in bus["services"]]
+    digest=hashlib.sha256((algorithm+"\n").encode())
+    for group in (stops,calls,profiles):
+        for row in sorted(group):digest.update(row)
+    return algorithm+":"+digest.hexdigest()
 
 
 def minute(text):
@@ -305,6 +327,23 @@ def pairs(nodes,radius):
             if i!=j and (n["kind"]=="platform" or nodes[j]["kind"]=="platform"):yield i,j
 
 
+def candidate_pairs(nodes, radius, sample_limit=0):
+    candidates = list(pairs(nodes, radius))
+    require(len(candidates) == len(set(candidates)), "duplicate transfer pair")
+    if sample_limit:
+        total = len(candidates)
+        count = min(total, sample_limit)
+        candidates = [candidates[i * total // count] for i in range(count)]
+    return candidates
+
+
+def walking_coverage(nodes, domain, edges):
+    def kind(a,b):return nodes[a]["kind"]+"->"+nodes[b]["kind"]
+    opportunities=collections.Counter(kind(a,b) for a,b in domain)
+    available=collections.Counter(kind(a,b) for a,b,*_ in edges)
+    return {k:{"candidates":v,"accepted":available[k]} for k,v in sorted(opportunities.items())}
+
+
 Q="""query($a:PlanLabeledLocationInput!,$b:PlanLabeledLocationInput!,$d:PlanDateTimeInput!){planConnection(origin:$a,destination:$b,dateTime:$d,modes:{directOnly:true,direct:[WALK]},first:1){routingErrors{code} edges{node{legs{mode distance duration startTime endTime from{lat lon stop{gtfsId}} to{lat lon stop{gtfsId}} legGeometry{points}}}}}}"""
 
 
@@ -425,19 +464,42 @@ def validate_directory(path):
         else:raise BuildError("unknown node kind")
     x=json.loads((path/"transfer-costs.json").read_bytes());require(x["schemaVersion"]==SCHEMA,"transfer schema");seen=set()
     radius=m["inputs"]["walkingRadiusMetres"];require(radius in (300,500,800,1000),"walking radius")
-    for a,b,d,s,sa,sb in x["edges"]:
-        require(type(a) is int and type(b) is int and 0<=a<len(nodes) and 0<=b<len(nodes) and a!=b and (a,b) not in seen and type(d) is int and type(s) is int and 0<d<=100000 and 0<s<=86400 and 0<=sa<=30 and 0<=sb<=30,"bad transfer row")
+    sample_limit=m["inputs"]["sampleLimit"]
+    require(type(sample_limit) is int and sample_limit>=0 and type(m["inputs"]["historicalRailArchive"]) is bool,"invalid sample provenance")
+    require([n["id"] for n in nodes]==sorted(n["id"] for n in nodes),"noncanonical node order")
+    domain=set(candidate_pairs(nodes,radius,sample_limit))
+    require(x.get("basis")==station_timing.BASIS and m["inputs"].get("stationTimingModel")==station_timing.MODEL,"unsupported station timing model")
+    station_counts=collections.Counter()
+    for row in x["edges"]:
+        require(len(row) in (6,7),"bad transfer row length")
+        a,b,d,s,sa,sb=row[:6]
+        require(type(a) is int and type(b) is int and 0<=a<len(nodes) and 0<=b<len(nodes) and a!=b and (a,b) not in seen and type(d) is int and type(s) is int and 0<d<=100000 and 0<s<=86400,"bad transfer row")
+        require((a,b) in domain,"transfer outside directed candidate domain")
         u,v=nodes[a],nodes[b]
-        if "platform" in (u["kind"],v["kind"]):require(u.get("station") is not None and u.get("station")==v.get("station"),"invalid station transfer")
-        else:require("bus" in (u["kind"],v["kind"]) and d<=radius and metres(u["coordinate"],v["coordinate"])<=radius,"invalid outdoor transfer")
+        if "platform" in (u["kind"],v["kind"]):
+            require(len(row)==7 and sa is None and sb is None,"indoor estimate cannot claim street-path snaps")
+            info=row[6];kind=info["kind"];floors=info["floorTransitions"];spread=info["spreadSeconds"];horizontal=info["horizontalSeparationMetres"]
+            allowed={"access"} if u["kind"]=="entrance" else {"egress"} if v["kind"]=="entrance" else {"transfer","unpaidTransfer"}
+            require(kind in allowed and type(floors) is int and 0<=floors<=30 and type(spread) is int and 30<=spread<=86400 and type(horizontal) in (int,float) and abs(horizontal-metres(u["coordinate"],v["coordinate"]))<=.02,"invalid station estimate")
+            model=station_timing.MODEL
+            require(d==max(model["minimumHorizontalMetres"],math.ceil(metres(u["coordinate"],v["coordinate"]))) and s==math.ceil(d*10/model["horizontalDecimetresPerSecond"])+floors*model["secondsPerFloor"]+model["orientationSeconds"]+(model["unpaidGateSeconds"] if kind=="unpaidTransfer" else 0),"station timing formula mismatch")
+            station_counts[kind]+=1
+        else:require(len(row)==6 and d<=radius and type(sa) in (int,float) and type(sb) in (int,float) and 0<=sa<=30 and 0<=sb<=30,"invalid outdoor walking radius/snaps")
         seen.add((a,b))
     coverage=m["coverage"]
-    require(len(seen)==coverage["walkingEdges"] and len(seen)+sum(coverage["unavailableWalking"].values())==coverage["walkingPairs"],"edge count mismatch")
+    unavailable=coverage["unavailableWalking"]
+    require(set(unavailable)<={"noPath","endpointMismatch","invalidPath","unsupportedShape","overWalkingRadius","stationTimingUnavailable"} and all(type(n) is int and n>=0 for n in unavailable.values()),"invalid walking failure counts")
+    require(0<len(seen)==coverage["walkingEdges"] and len(seen)+sum(unavailable.values())==coverage["walkingPairs"]==len(domain),"edge count mismatch")
+    require(dict(station_counts)==coverage.get("stationTiming",{}),"station timing coverage mismatch")
+    if "walkingByDirection" in coverage:
+        require(coverage["walkingByDirection"]==walking_coverage(nodes,domain,x["edges"]),"directional walking coverage mismatch")
+    if "nodeKinds" in coverage:
+        require(coverage["nodeKinds"]==dict(collections.Counter(n["kind"] for n in nodes)),"node kind coverage mismatch")
     priors=json.loads((path/"bus-running-times.json").read_bytes());require(priors["schemaVersion"]==SCHEMA,"bus timing schema");routes=set();counts=collections.Counter()
     for r in priors["routes"]:
-        require(r["route"] not in routes and len(r["calls"])>0 and set(r["days"])=={"WD","SAT","SUN"},"invalid timing route")
+        require(isinstance(r["route"],str) and re.fullmatch(r"[A-Za-z0-9]{1,20}:[A-Za-z0-9]{1,20}:[12]",r["route"]) and r["route"] not in routes and len(r["calls"])>0 and set(r["days"])=={"WD","SAT","SUN"},"invalid timing route")
         routes.add(r["route"]);calls=r["calls"]
-        require(all(type(seq) is int and stop in bus for seq,stop in calls) and all(a[0]<b[0] for a,b in zip(calls,calls[1:])),"invalid timing call")
+        require(all(type(seq) is int and 1<=seq<=1000 and stop in bus for seq,stop in calls) and all(a[0]<b[0] for a,b in zip(calls,calls[1:])),"invalid timing call")
         for day,rows in r["days"].items():
             require(len(rows)==len(calls)-1,"timing row count")
             for i,row in enumerate(rows):
@@ -445,9 +507,46 @@ def validate_directory(path):
                 sec,spread,basis=row;require(calls[i][0]+1==calls[i+1][0] and type(sec) is int and 0<sec<=10800 and type(spread) is int and spread>0 and basis in ("firstLast","singleClock","neighbouringInterval","routeSpeed"),"invalid timing edge")
                 counts[day+"/"+basis]+=1
     require(dict(counts)==coverage["busTiming"],"timing coverage mismatch")
+    if "busRoutePatterns" in coverage:require(len(routes)==coverage["busRoutePatterns"],"bus route coverage mismatch")
     require(m["generationID"]==sha(canonical(m["inputs"])),"generation identity mismatch")
     require(m["publicationCandidate"]==(not m["inputs"]["sampleLimit"] and not m["inputs"]["historicalRailArchive"]),"publication provenance mismatch")
     return m
+
+
+def review_directory(path, previous_manifest=None):
+    """Summarize model coverage, not accessibility or legal approval."""
+    m = validate_directory(path)
+    nodes = json.loads((path/"nodes.json").read_bytes())
+    edges = json.loads((path/"transfer-costs.json").read_bytes())["edges"]
+    routes = json.loads((path/"bus-running-times.json").read_bytes())["routes"]
+    domain = candidate_pairs(nodes,m["inputs"]["walkingRadiusMetres"],m["inputs"]["sampleLimit"])
+    incoming={b for a,b,*_ in edges};outgoing={a for a,b,*_ in edges}
+    def pct(values,p):
+        x=sorted(values)
+        return x[math.ceil(len(x)*p)-1] if x else None
+    counts=collections.Counter(n["kind"] for n in nodes)
+    walking=walking_coverage(nodes,domain,edges)
+    missing={k:{"noIncoming":sum(i not in incoming for i,n in enumerate(nodes) if n["kind"]==k),"noOutgoing":sum(i not in outgoing for i,n in enumerate(nodes) if n["kind"]==k)} for k in sorted(counts)}
+    bus={}
+    for day in ("WD","SAT","SUN"):
+        rows=[r for route in routes for r in route["days"][day]]
+        durations=[r[0] for r in rows if r is not None]
+        bus[day]={"segments":len(rows),"supported":len(durations),"medianSeconds":pct(durations,.5),"p95Seconds":pct(durations,.95),"maxSeconds":max(durations,default=None),"routesWithoutSupportedSegments":sum(not any(r is not None for r in route["days"][day]) for route in routes)}
+    report={"generationID":m["generationID"],"nodeKinds":dict(counts),"walkingByDirection":walking,"nodesWithoutWalkingConnections":missing,"busRoutePatterns":len(routes),"busByDay":bus,"stationTiming":m["coverage"].get("stationTiming",{})}
+    if previous_manifest is not None and m["publicationCandidate"]:
+        previous=json.loads(previous_manifest.read_bytes())
+        require(previous["schemaVersion"]==SCHEMA and previous["publicationCandidate"] is True and previous["inputs"]["walkingRadiusMetres"]==m["inputs"]["walkingRadiusMetres"],"previous generation not comparable; review required")
+        old=previous["coverage"];new=m["coverage"]
+        def day_supported(c,day):return sum(v for k,v in c["busTiming"].items() if k.startswith(day+"/") and k!=day+"/unavailable")
+        # A coarse anomaly tripwire, not a target for forcing more paths.
+        comparisons={k:(old[k],new[k]) for k in ("nodes","walkingPairs","walkingEdges")}
+        comparisons.update({day+" supported bus segments":(day_supported(old,day),bus[day]["supported"]) for day in bus})
+        comparisons.update({k+" nodes":(v,counts[k]) for k,v in old.get("nodeKinds",{}).items()})
+        comparisons.update({k+" walks":(v["accepted"],walking.get(k,{}).get("accepted",0)) for k,v in old.get("walkingByDirection",{}).items()})
+        if "busRoutePatterns" in old:comparisons["bus route patterns"]=(old["busRoutePatterns"],len(routes))
+        report["previousCoverage"]={k:{"previous":a,"current":b} for k,(a,b) in comparisons.items()}
+        require(all(b*10>=a*9 for a,b in comparisons.values()),"coverage dropped by more than 10%: "+", ".join(k for k,(a,b) in comparisons.items() if b*10<a*9)+"; review required, retain previous generation")
+    return report
 
 
 def build(args):
@@ -458,6 +557,7 @@ def build(args):
     else:gtfs,_=get(BROKER+"/rail/schedule",16*1024*1024)
     # Fail cheaply on incompatible train inputs before acquiring all Bus pages/graph.
     rail,service_date=rail_nodes(manifest_raw,rail_assets,gtfs)
+    station_facts,boarding_options=station_timing.facts(json.loads(rail_assets["stage1-stations.json"]),gtfs)
     rail_network = fingerprint_archive(gtfs)
     rail_schedule_sha = sha(gtfs)
     # Geometry is stable across schedules. Use a reference noon within the
@@ -476,7 +576,9 @@ def build(args):
     with tempfile.TemporaryDirectory(prefix="sg-journey-build-") as name:
         work=pathlib.Path(name);graph=work/"graph";graph.mkdir()
         osm=args.osm.read_bytes() if args.osm else get(OSM_URL,100*1024*1024)[0]
-        inputs={"builderSHA256":sha(pathlib.Path(__file__).read_bytes()+pathlib.Path(__file__).with_name("rail_network.py").read_bytes()),"busSourceSHA256":sha(canonical(bus)),"railRelease":tag,"railManifestSHA256":sha(manifest_raw),"railNetworkFingerprint":rail_network,"osmSHA256":sha(osm),"otpSHA256":OTP_SHA,"otpBuildConfigSHA256":sha(canonical(CONFIG)),"walkingRadiusMetres":args.radius,"sampleLimit":args.sample_pairs,"historicalRailArchive":args.rail_archive is not None}
+        inputs={"builderSHA256":sha(pathlib.Path(__file__).read_bytes()+pathlib.Path(__file__).with_name("rail_network.py").read_bytes()+pathlib.Path(__file__).with_name("station_timing.py").read_bytes()),"busSourceSHA256":sha(canonical(bus)),"railRelease":tag,"railManifestSHA256":sha(manifest_raw),"railNetworkFingerprint":rail_network,"osmSHA256":sha(osm),"otpSHA256":OTP_SHA,"otpBuildConfigSHA256":sha(canonical(CONFIG)),"walkingRadiusMetres":args.radius,"sampleLimit":args.sample_pairs,"historicalRailArchive":args.rail_archive is not None}
+        inputs["busRoutingFingerprint"]=bus_routing_fingerprint(bus)
+        inputs["stationTimingModel"]=station_timing.MODEL
         generation=sha(canonical(inputs))
         if args.previous_manifest and json.loads(args.previous_manifest.read_bytes()).get("generationID")==generation:
             print("UNCHANGED: no new generation",flush=True);return
@@ -495,14 +597,15 @@ def build(args):
             try:
                 wait_for_otp(process, logfile, args.port, expected_stops, args.startup_timeout)
                 when=dt.datetime.fromisoformat(service_date+"T12:00:00+08:00")
-                candidates=list(pairs(nodes,args.radius)); require(len(candidates)==len(set(candidates)),"duplicate transfer pair")
-                if args.sample_pairs:
-                    # deterministic sample covering the ordered candidate domain
-                    total=len(candidates);candidates=[candidates[i*total//min(total,args.sample_pairs)] for i in range(min(total,args.sample_pairs))]
+                candidates=candidate_pairs(nodes,args.radius,args.sample_pairs)
                 print(f"Walking: {len(candidates)} directed candidate pairs",flush=True)
                 accepted=[];failures=collections.Counter()
                 def solve(pair):
-                    i,j=pair;return i,j,*query_walk(args.port,nodes[i],nodes[j],when,args.radius)
+                    i,j=pair;a,b=nodes[i],nodes[j]
+                    if "platform" in (a["kind"],b["kind"]):
+                        row=station_timing.estimate(a,b,station_facts,boarding_options)
+                        return i,j,row,None if row is not None else "stationTimingUnavailable"
+                    return i,j,*query_walk(args.port,a,b,when,args.radius)
                 with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                     for index,(i,j,row,reason) in enumerate(pool.map(solve,candidates),1):
                         if row is None:failures[reason]+=1
@@ -517,11 +620,14 @@ def build(args):
         args.output.parent.mkdir(parents=True,exist_ok=True)
         staging=pathlib.Path(tempfile.mkdtemp(prefix=".journey-publish-",dir=args.output.parent))
         try:
-            payloads={"nodes.json":nodes,"transfer-costs.json":{"schemaVersion":SCHEMA,"basis":"directed-otp-modelled-cost-not-step-free","edges":accepted},"bus-running-times.json":priors}
+            payloads={"nodes.json":nodes,"transfer-costs.json":{"schemaVersion":SCHEMA,"basis":station_timing.BASIS,"edges":accepted},"bus-running-times.json":priors}
             files={}
             for file,payload in payloads.items():
                 raw=canonical(payload);(staging/file).write_bytes(raw);files[file]={"sha256":sha(raw),"bytes":len(raw)}
-            m={"schemaVersion":SCHEMA,"generationID":generation,"inputs":inputs,"buildRailScheduleSHA256":rail_schedule_sha,"walkDate":service_date,"assets":files,"coverage":{"nodes":len(nodes),"walkingPairs":len(candidates),"walkingEdges":len(accepted),"unavailableWalking":dict(failures),"busTiming":timing_counts},"oldestBusPageAt":dt.datetime.fromtimestamp(min(stops_at,calls_at,services_at),dt.timezone.utc).isoformat(),"createdAt":dt.datetime.now(dt.timezone.utc).isoformat(),"publicationCandidate":not args.sample_pairs and not args.rail_archive,"attribution":["LTA DataMall","SG-Rail-Data","© OpenStreetMap contributors (ODbL)","BBBike extract",f"OpenTripPlanner {OTP_VERSION}"],"limits":["Modelled timing; not actual vehicle schedules or physical accessibility.","Directed outdoor transfer radius is a search bound.","Distinct coincident platforms may be unavailable.","Retiming, opening hours and live operations must be checked at use."]}
+            m={"schemaVersion":SCHEMA,"generationID":generation,"inputs":inputs,"buildRailScheduleSHA256":rail_schedule_sha,"walkDate":service_date,"assets":files,"coverage":{"nodes":len(nodes),"walkingPairs":len(candidates),"walkingEdges":len(accepted),"unavailableWalking":dict(failures),"busTiming":timing_counts},"oldestBusPageAt":dt.datetime.fromtimestamp(min(stops_at,calls_at,services_at),dt.timezone.utc).isoformat(),"createdAt":dt.datetime.now(dt.timezone.utc).isoformat(),"publicationCandidate":not args.sample_pairs and not args.rail_archive,"attribution":["LTA DataMall","SG-Rail-Data","© OpenStreetMap contributors (ODbL)","BBBike extract",f"OpenTripPlanner {OTP_VERSION}"],"limits":["Modelled timing; not actual vehicle schedules or physical accessibility.","Directed outdoor transfer radius is a search bound.","Indoor costs are structural estimates from platform/concourse levels and horizontal separation, not routed indoor geometry, surveyed distance or verified accessibility. Coincident same-level transfers use a positive estimated allowance, not confirmed cross-platform links.","Retiming, opening hours and live operations must be checked at use."]}
+            m["coverage"].update({"nodeKinds":dict(collections.Counter(n["kind"] for n in nodes)),"walkingByDirection":walking_coverage(nodes,candidates,accepted),"busRoutePatterns":len(grouped),"stationTiming":dict(collections.Counter(r[6]["kind"] for r in accepted if len(r)==7))})
+            m["sourceLinks"]={"LTA DataMall": "https://datamall.lta.gov.sg/content/datamall/en/dynamic-data.html", "Singapore Open Data Licence": "https://data.gov.sg/open-data-licence", "LTA API terms": "https://datamall.lta.gov.sg/content/datamall/en/api-terms-of-service.html", "SG-Rail-Data": f"https://github.com/{RAIL_REPO}/releases/tag/{tag}", "SgWiki rail source": "https://sgwiki.miraheze.org/", "OneMap data licence": "https://www.onemap.gov.sg/legal/opendatalicence.html", "OpenStreetMap": "https://www.openstreetmap.org/copyright", "Open Database License": "https://opendatacommons.org/licenses/odbl/1-0/", "BBBike Singapore": OSM_URL}
+            m["licenceNotices"]={"transfer-costs.json":"Contains information from OpenStreetMap contributors, available under the Open Database Licence (ODbL) 1.0; public machine-readable walking-cost data and build method. See sourceLinks.","nodes.json":"Public LTA DataMall and SG-Rail-Data identities/coordinates; source licence and attribution apply, including OneMap/SgWiki upstream sources.","bus-running-times.json":"Contains derived information from LTA DataMall Bus Routes, Bus Stops and Bus Services, available under Singapore Open Data Licence 1.0. See oldestBusPageAt, createdAt and sourceLinks. Estimates, not LTA timetables."}
             (staging/"manifest.json").write_bytes(canonical(m));validate_directory(staging);staging.rename(args.output)
             print(f"Built {generation[:12]}: {len(accepted)} paths, {dict(failures)}, {sum(x['bytes'] for x in files.values())} bytes",flush=True)
         finally:
@@ -532,9 +638,11 @@ def main():
     ap=argparse.ArgumentParser(description=__doc__);sub=ap.add_subparsers(dest="command",required=True)
     b=sub.add_parser("build");b.add_argument("--output",type=pathlib.Path,required=True);b.add_argument("--previous-manifest",type=pathlib.Path);b.add_argument("--rail-archive",type=pathlib.Path,help="Explicit compatible historical input, never publishable");b.add_argument("--osm",type=pathlib.Path);b.add_argument("--otp-jar",type=pathlib.Path);b.add_argument("--java",default="java");b.add_argument("--radius",type=int,default=500,choices=(300,500,800,1000));b.add_argument("--port",type=int,default=19121);b.add_argument("--startup-timeout",type=int,default=600,help="Maximum seconds for OTP graph startup");b.add_argument("--sample-pairs",type=int,default=0,help="Deterministic research sample; never publishable")
     v=sub.add_parser("validate");v.add_argument("directory",type=pathlib.Path);v.add_argument("--for-publication",action="store_true")
+    r=sub.add_parser("review");r.add_argument("directory",type=pathlib.Path);r.add_argument("--previous-manifest",type=pathlib.Path)
     args=ap.parse_args()
     try:
         if args.command=="build":require(args.sample_pairs>=0 and 1024<=args.port<=65535 and 60<=args.startup_timeout<=900,"invalid build bounds");build(args)
+        elif args.command=="review":print(json.dumps(review_directory(args.directory,args.previous_manifest),indent=2,sort_keys=True))
         else:
             m=validate_directory(args.directory)
             if args.for_publication:require(m["publicationCandidate"],"sample/historical input cannot publish")

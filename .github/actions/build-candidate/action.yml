@@ -43,10 +43,18 @@ runs:
           exit 0
         fi
         python3 journey_data.py validate "$RUNNER_TEMP/candidate" --for-publication
-        echo 'changed=true' >> "$GITHUB_OUTPUT"
         python3 - <<'PY'
         import json, os, pathlib
-        m = json.loads((pathlib.Path(os.environ['RUNNER_TEMP'])/'candidate/manifest.json').read_bytes())
+        from journey_data import review_directory, BuildError
+        root = pathlib.Path(os.environ['RUNNER_TEMP'])
+        m = json.loads((root/'candidate/manifest.json').read_bytes())
+        previous = root/'previous/manifest.json'
+        try:
+            review = review_directory(root/'candidate', previous if previous.is_file() else None)
+        except BuildError as e:
+            raise SystemExit(f'Coverage review stopped: {e}') from None
         with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
             f.write('## Journey data candidate\n\n```json\n'+json.dumps(m,indent=2)+'\n```\n')
+            f.write('## Model coverage review (not physical-access qualification)\n\n```json\n'+json.dumps(review,indent=2)+'\n```\n')
         PY
+        echo 'changed=true' >> "$GITHUB_OUTPUT"

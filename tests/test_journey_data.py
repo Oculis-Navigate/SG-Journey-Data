@@ -49,6 +49,18 @@ class Tests(unittest.TestCase):
         self.assertIsNone(route["days"]["WD"][1]);self.assertIsNone(route["days"]["SAT"][0]);self.assertEqual(counts["WD/unavailable"],1)
         with self.assertRaises(j.BuildError):j.bus_snapshot(stops,calls+[calls[0]],[service])
 
+    def test_bus_routing_fingerprint_matches_native_projection(self):
+        stops=[{"BusStopCode":"10001","Latitude":1.3,"Longitude":103.8},{"BusStopCode":"10002","Latitude":1.301,"Longitude":103.8}]
+        rows=[call(1,"10001",0,"0500","2300"),call(2,"10002",.5,"0502","2302")]
+        profiles=[{"Operator":"X","ServiceNo":"10","Direction":1,"OriginCode":"10001","DestinationCode":"10002","AM_Offpeak_Freq":"2-4"}]
+        bus={"stops":stops,"calls":rows,"services":profiles}
+        expected="bus-routing-v1:a6c8cd28794f2dfa07e549e5f08124156b42568c30e54b1a3046b7c12715b3cc"
+        self.assertEqual(j.bus_routing_fingerprint(bus),expected)
+        stops.reverse();rows.reverse();stops[0]["Description"]="Display rename"
+        self.assertEqual(j.bus_routing_fingerprint(bus),expected)
+        profiles[0]["AM_Offpeak_Freq"]="3-5"
+        self.assertNotEqual(j.bus_routing_fingerprint(bus),expected)
+
     def test_directed_pair_domain(self):
         nodes=[{"id":"bus:a","kind":"bus","coordinate":[1.3,103.8]}, {"id":"bus:b","kind":"bus","coordinate":[1.301,103.8]},
                {"id":"entrance:s/A","kind":"entrance","station":"s","coordinate":[1.302,103.8]},
@@ -57,6 +69,12 @@ class Tests(unittest.TestCase):
                {"id":"bus:far","kind":"bus","coordinate":[1.32,103.8]}]
         pairs=set(j.pairs(nodes,500));self.assertIn((0,1),pairs);self.assertIn((1,0),pairs);self.assertIn((0,2),pairs);self.assertNotIn((0,3),pairs)
         self.assertIn((2,3),pairs);self.assertIn((3,4),pairs);self.assertNotIn((0,5),pairs);self.assertNotIn((0,0),pairs)
+        # Independently enumerate the finite directed domain (no grid).
+        expected={(i,k) for i,a in enumerate(nodes) for k,b in enumerate(nodes) if i!=k and (
+            ("platform" in (a["kind"],b["kind"]) and a.get("station") is not None and a.get("station")==b.get("station")) or
+            ("bus" in (a["kind"],b["kind"]) and "platform" not in (a["kind"],b["kind"]) and j.metres(a["coordinate"],b["coordinate"])<=500))}
+        self.assertEqual(pairs,expected)
+        self.assertEqual(len(j.candidate_pairs(nodes,500,3)),3)
 
     def test_walk_decode_checks_actual_id_geometry_and_positive_duration(self):
         a={"kind":"entrance","coordinate":[1.3,103.8]};b={"kind":"platform","stopID":"X_A","coordinate":[1.301,103.8]}
@@ -126,17 +144,45 @@ class Tests(unittest.TestCase):
 
     def test_manifest_hash_coverage_and_candidate_gate(self):
         with tempfile.TemporaryDirectory() as d:
-            p=pathlib.Path(d);inputs={"walkingRadiusMetres":500,"sampleLimit":1,"historicalRailArchive":True}
+            p=pathlib.Path(d);inputs={"walkingRadiusMetres":500,"sampleLimit":1,"historicalRailArchive":True,"stationTimingModel":j.station_timing.MODEL}
             nodes=[{"id":"bus:10001","kind":"bus","stopCode":"10001","coordinate":[1.3,103.8]}, {"id":"bus:10002","kind":"bus","stopCode":"10002","coordinate":[1.301,103.8]}]
             bus={"schemaVersion":1,"routes":[{"route":"X:10:1","calls":[[1,"10001"],[2,"10002"]],"days":{"WD":[[60,60,"firstLast"]],"SAT":[None],"SUN":[None]}}]}
-            payload={"nodes.json":nodes,"transfer-costs.json":{"schemaVersion":1,"edges":[[0,1,120,120,0,0]]},"bus-running-times.json":bus}
+            payload={"nodes.json":nodes,"transfer-costs.json":{"schemaVersion":1,"basis":j.station_timing.BASIS,"edges":[[0,1,120,120,0,0]]},"bus-running-times.json":bus}
             files={}
             for k,v in payload.items():raw=j.canonical(v);(p/k).write_bytes(raw);files[k]={"bytes":len(raw),"sha256":j.sha(raw)}
             m={"schemaVersion":1,"inputs":inputs,"generationID":j.sha(j.canonical(inputs)),"publicationCandidate":False,"assets":files,"coverage":{"nodes":2,"walkingPairs":1,"walkingEdges":1,"unavailableWalking":{},"busTiming":{"WD/firstLast":1,"SAT/unavailable":1,"SUN/unavailable":1}}}
-            (p/"manifest.json").write_bytes(j.canonical(m));self.assertEqual(j.validate_directory(p)["publicationCandidate"],False)
+            def write_manifest(): (p/"manifest.json").write_bytes(j.canonical(m))
+            write_manifest();self.assertEqual(j.validate_directory(p)["publicationCandidate"],False)
+            # Same two valid identities, but the reverse edge was not sampled.
+            transfer=p/"transfer-costs.json";original=transfer.read_bytes()
+            reversed_edge=j.canonical({"schemaVersion":1,"basis":j.station_timing.BASIS,"edges":[[1,0,120,120,0,0]]})
+            transfer.write_bytes(reversed_edge);files[transfer.name]={"bytes":len(reversed_edge),"sha256":j.sha(reversed_edge)};write_manifest()
+            with self.assertRaisesRegex(j.BuildError,"outside directed candidate domain"):j.validate_directory(p)
+            transfer.write_bytes(original);files[transfer.name]={"bytes":len(original),"sha256":j.sha(original)};write_manifest()
             bad=dict(m,publicationCandidate=True);(p/"manifest.json").write_bytes(j.canonical(bad))
             with self.assertRaisesRegex(j.BuildError,"publication provenance"):j.validate_directory(p)
-            (p/"manifest.json").write_bytes(j.canonical(m));(p/"nodes.json").write_bytes(b"[]")
+            # A truncated full candidate cannot relabel its sample as exhaustive.
+            inputs.update(sampleLimit=0,historicalRailArchive=False)
+            m.update(generationID=j.sha(j.canonical(inputs)),publicationCandidate=True)
+            write_manifest()
+            with self.assertRaisesRegex(j.BuildError,"edge count mismatch"):j.validate_directory(p)
+            m["coverage"].update(walkingPairs=2,unavailableWalking={"noPath":1},nodeKinds={"bus":2},walkingByDirection={"bus->bus":{"candidates":2,"accepted":1}},busRoutePatterns=1)
+            write_manifest();self.assertTrue(j.validate_directory(p)["publicationCandidate"])
+            report=j.review_directory(p)
+            self.assertEqual(report["walkingByDirection"],m["coverage"]["walkingByDirection"])
+            self.assertEqual(report["nodesWithoutWalkingConnections"],{"bus":{"noIncoming":1,"noOutgoing":1}})
+            self.assertEqual(report["busByDay"]["WD"]["medianSeconds"],60)
+            self.assertEqual(report["busByDay"]["SAT"]["supported"],0)
+            prior=p/"previous.json";prior.write_bytes(j.canonical(m))
+            self.assertIn("previousCoverage",j.review_directory(p,prior))
+            old=json.loads(prior.read_bytes());old["coverage"]["walkingByDirection"]["bus->bus"]["accepted"]=2
+            prior.write_bytes(j.canonical(old))
+            with self.assertRaisesRegex(j.BuildError,"bus->bus walks"):j.review_directory(p,prior)
+            m["coverage"]["unavailableWalking"]={"noPath":2,"invalidPath":-1};write_manifest()
+            with self.assertRaisesRegex(j.BuildError,"invalid walking failure counts"):j.validate_directory(p)
+            m["coverage"]["unavailableWalking"]={"noPath":1};m["coverage"]["walkingByDirection"]["bus->bus"]["accepted"]=0;write_manifest()
+            with self.assertRaisesRegex(j.BuildError,"directional walking coverage mismatch"):j.validate_directory(p)
+            m["coverage"]["walkingByDirection"]["bus->bus"]["accepted"]=1;write_manifest();(p/"nodes.json").write_bytes(b"[]")
             with self.assertRaises(j.BuildError):j.validate_directory(p)
 
 
