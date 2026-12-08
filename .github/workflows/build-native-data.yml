@@ -1,4 +1,4 @@
-name: Build Native Journey data
+name: Build On-Device Journey Data
 on:
   workflow_dispatch:
     inputs:
@@ -20,7 +20,7 @@ jobs:
     if: >-
       github.ref == 'refs/heads/main' &&
       ((github.event_name == 'workflow_dispatch' && !inputs.publish) ||
-       (github.event_name == 'schedule' && vars.SG_JOURNEY_NATIVE_AUTO_BUILD == 'true'))
+       (github.event_name == 'schedule' && vars.ON_DEVICE_AUTO_BUILD == 'true'))
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -37,8 +37,8 @@ jobs:
     if: >-
       github.ref == 'refs/heads/main' &&
       github.event_name == 'workflow_dispatch' && inputs.publish &&
-      vars.SG_JOURNEY_NATIVE_PUBLICATION_APPROVED == 'true'
-    environment: journey-native-data-production
+      vars.ALLOW_ON_DEVICE_RELEASE == 'true'
+    environment: on-device-release
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
@@ -72,9 +72,9 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       (github.ref != 'refs/heads/main' ||
-       (inputs.publish && vars.SG_JOURNEY_NATIVE_PUBLICATION_APPROVED != 'true'))
+       (inputs.publish && vars.ALLOW_ON_DEVICE_RELEASE != 'true'))
     runs-on: ubuntu-24.04
     steps:
       - run: |
-          echo 'Use protected main. Publishing also requires SG_JOURNEY_NATIVE_PUBLICATION_APPROVED=true and approval in journey-native-data-production.'
+          echo 'Use protected main. On-device publication requires ALLOW_ON_DEVICE_RELEASE=true and deployment to on-device-release.'
           exit 1

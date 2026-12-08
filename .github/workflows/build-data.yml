@@ -1,4 +1,4 @@
-name: Build Journey data
+name: Build Legacy Journey Data
 on:
   workflow_dispatch:
     inputs:
@@ -20,8 +20,8 @@ jobs:
     if: >-
       github.ref == 'refs/heads/main' &&
       ((github.event_name == 'workflow_dispatch' && !inputs.publish) ||
-       (github.event_name == 'schedule' && vars.SG_JOURNEY_AUTO_BUILD == 'true' &&
-        (vars.SG_JOURNEY_AUTO_PUBLISH != 'true' || vars.SG_JOURNEY_PUBLICATION_APPROVED != 'true')))
+       (github.event_name == 'schedule' && vars.LEGACY_AUTO_BUILD == 'true' &&
+        (vars.LEGACY_AUTO_PUBLISH != 'true' || vars.ALLOW_LEGACY_RELEASE != 'true')))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -37,10 +37,10 @@ jobs:
     name: Publish derived release
     if: >-
       github.ref == 'refs/heads/main' &&
-      vars.SG_JOURNEY_PUBLICATION_APPROVED == 'true' &&
+      vars.ALLOW_LEGACY_RELEASE == 'true' &&
       ((github.event_name == 'workflow_dispatch' && inputs.publish) ||
-       (github.event_name == 'schedule' && vars.SG_JOURNEY_AUTO_BUILD == 'true' && vars.SG_JOURNEY_AUTO_PUBLISH == 'true'))
-    environment: journey-data-production
+       (github.event_name == 'schedule' && vars.LEGACY_AUTO_BUILD == 'true' && vars.LEGACY_AUTO_PUBLISH == 'true'))
+    environment: legacy-release
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -69,9 +69,9 @@ jobs:
     name: Explain blocked dispatch
     if: >-
       github.event_name == 'workflow_dispatch' &&
-      (github.ref != 'refs/heads/main' || (inputs.publish && vars.SG_JOURNEY_PUBLICATION_APPROVED != 'true'))
+      (github.ref != 'refs/heads/main' || (inputs.publish && vars.ALLOW_LEGACY_RELEASE != 'true'))
     runs-on: ubuntu-latest
     steps:
       - run: |
-          echo 'Run on protected main. Publication also requires SG_JOURNEY_PUBLICATION_APPROVED=true after review.'
+          echo 'Run on protected main. Legacy publication requires ALLOW_LEGACY_RELEASE=true and deployment to legacy-release.'
           exit 1
