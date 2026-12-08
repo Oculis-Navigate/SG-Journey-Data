@@ -16,3 +16,5 @@ jobs:
         with:
           python-version: '3.12'
       - run: python3 -m unittest discover -s tests -v
+      - name: Compile qualified native reader and check portable primitives
+        run: python3 native_journey_data.py check-reader

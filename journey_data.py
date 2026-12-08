@@ -8,6 +8,7 @@ import concurrent.futures
 import csv
 import datetime as dt
 import hashlib
+import http.client
 import io
 import json
 import math
@@ -387,13 +388,18 @@ def decode_walk(result, a, b, when, radius):
         return None,reason
 
 
-def query_walk(port, a,b,when,radius):
+def query_walk(port, a,b,when,radius,connection=None):
     def loc(n):
         lat,lon=n["coordinate"]
         return {"location": {"stopLocation":{"stopLocationId":"1:"+n["stopID"]}} if n["kind"]=="platform" else {"coordinate":{"latitude":lat,"longitude":lon}}}
     payload=canonical({"query":Q,"variables":{"a":loc(a),"b":loc(b),"d":{"earliestDeparture":when.isoformat()}}})
-    req=urllib.request.Request(f"http://127.0.0.1:{port}/otp/gtfs/v1",data=payload,headers={"Content-Type":"application/json","User-Agent":"SG-Journey-Data/1.0"})
-    with urllib.request.urlopen(req,timeout=30) as f:raw=f.read(2*1024*1024+1)
+    headers={"Content-Type":"application/json","User-Agent":"SG-Journey-Data/1.0"}
+    if connection is None:
+        req=urllib.request.Request(f"http://127.0.0.1:{port}/otp/gtfs/v1",data=payload,headers=headers)
+        with urllib.request.urlopen(req,timeout=30) as f:raw=f.read(2*1024*1024+1)
+    else:
+        connection.request("POST","/otp/gtfs/v1",body=payload,headers=headers)
+        response=connection.getresponse();require(response.status==200,"OTP query failed");raw=response.read(2*1024*1024+1)
     require(len(raw)<=2*1024*1024,"OTP response limit")
     return decode_walk(json.loads(raw),a,b,when,radius)
 
@@ -549,8 +555,9 @@ def review_directory(path, previous_manifest=None):
     return report
 
 
-def build(args):
+def build(args, *, native=None):
     require(not args.output.exists(),"output already exists; never overwrite a generation")
+    if native is not None:require(not args.sample_pairs and args.rail_archive is None,"native candidate requires complete current sources")
     tag,manifest_raw,rail_assets=rail_release()
     if args.rail_archive:
         gtfs=args.rail_archive.read_bytes()
@@ -579,8 +586,10 @@ def build(args):
         inputs={"builderSHA256":sha(pathlib.Path(__file__).read_bytes()+pathlib.Path(__file__).with_name("rail_network.py").read_bytes()+pathlib.Path(__file__).with_name("station_timing.py").read_bytes()),"busSourceSHA256":sha(canonical(bus)),"railRelease":tag,"railManifestSHA256":sha(manifest_raw),"railNetworkFingerprint":rail_network,"osmSHA256":sha(osm),"otpSHA256":OTP_SHA,"otpBuildConfigSHA256":sha(canonical(CONFIG)),"walkingRadiusMetres":args.radius,"sampleLimit":args.sample_pairs,"historicalRailArchive":args.rail_archive is not None}
         inputs["busRoutingFingerprint"]=bus_routing_fingerprint(bus)
         inputs["stationTimingModel"]=station_timing.MODEL
+        if native is not None:inputs["nativeWalkingBuilder"]=native.identity
         generation=sha(canonical(inputs))
-        if args.previous_manifest and json.loads(args.previous_manifest.read_bytes()).get("generationID")==generation:
+        previous=(native.previous_source_generation if native is not None else json.loads(args.previous_manifest.read_bytes()).get("generationID") if args.previous_manifest else None)
+        if previous==generation:
             print("UNCHANGED: no new generation",flush=True);return
         jar=args.otp_jar.read_bytes() if args.otp_jar else get(OTP_URL,200*1024*1024)[0]
         require(sha(jar)==OTP_SHA,"OTP JAR digest mismatch")
@@ -600,17 +609,27 @@ def build(args):
                 candidates=candidate_pairs(nodes,args.radius,args.sample_pairs)
                 print(f"Walking: {len(candidates)} directed candidate pairs",flush=True)
                 accepted=[];failures=collections.Counter()
-                def solve(pair):
+                def solve(pair,connection=None):
                     i,j=pair;a,b=nodes[i],nodes[j]
                     if "platform" in (a["kind"],b["kind"]):
                         row=station_timing.estimate(a,b,station_facts,boarding_options)
                         return i,j,row,None if row is not None else "stationTimingUnavailable"
-                    return i,j,*query_walk(args.port,a,b,when,args.radius)
-                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-                    for index,(i,j,row,reason) in enumerate(pool.map(solve,candidates),1):
+                    return i,j,*query_walk(args.port,a,b,when,args.radius,connection)
+                def collect(rows):
+                    for index,(i,j,row,reason) in enumerate(rows,1):
                         if row is None:failures[reason]+=1
                         else:accepted.append([i,j,*row])
                         if index%10000==0:print(f"Resolved {index}/{len(candidates)}",flush=True)
+                if native is None:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:collect(pool.map(solve,candidates))
+                else:
+                    # OTP request-local area links can affect turn costs when
+                    # requests overlap. The exact native parity oracle must be
+                    # isolated, serial, and from the SAME saved graph.
+                    connection=http.client.HTTPConnection("127.0.0.1",args.port,timeout=30)
+                    try:collect(solve(pair,connection) for pair in candidates)
+                    finally:connection.close()
+                    accepted.sort(key=lambda row:(row[0],row[1]))
                 require(accepted,"no usable walking costs")
             finally:
                 process.terminate()
@@ -628,8 +647,10 @@ def build(args):
             m["coverage"].update({"nodeKinds":dict(collections.Counter(n["kind"] for n in nodes)),"walkingByDirection":walking_coverage(nodes,candidates,accepted),"busRoutePatterns":len(grouped),"stationTiming":dict(collections.Counter(r[6]["kind"] for r in accepted if len(r)==7))})
             m["sourceLinks"]={"LTA DataMall": "https://datamall.lta.gov.sg/content/datamall/en/dynamic-data.html", "Singapore Open Data Licence": "https://data.gov.sg/open-data-licence", "LTA API terms": "https://datamall.lta.gov.sg/content/datamall/en/api-terms-of-service.html", "SG-Rail-Data": f"https://github.com/{RAIL_REPO}/releases/tag/{tag}", "SgWiki rail source": "https://sgwiki.miraheze.org/", "OneMap data licence": "https://www.onemap.gov.sg/legal/opendatalicence.html", "OpenStreetMap": "https://www.openstreetmap.org/copyright", "Open Database License": "https://opendatacommons.org/licenses/odbl/1-0/", "BBBike Singapore": OSM_URL}
             m["licenceNotices"]={"transfer-costs.json":"Contains information from OpenStreetMap contributors, available under the Open Database Licence (ODbL) 1.0; public machine-readable walking-cost data and build method. See sourceLinks.","nodes.json":"Public LTA DataMall and SG-Rail-Data identities/coordinates; source licence and attribution apply, including OneMap/SgWiki upstream sources.","bus-running-times.json":"Contains derived information from LTA DataMall Bus Routes, Bus Stops and Bus Services, available under Singapore Open Data Licence 1.0. See oldestBusPageAt, createdAt and sourceLinks. Estimates, not LTA timetables."}
-            (staging/"manifest.json").write_bytes(canonical(m));validate_directory(staging);staging.rename(args.output)
-            print(f"Built {generation[:12]}: {len(accepted)} paths, {dict(failures)}, {sum(x['bytes'] for x in files.values())} bytes",flush=True)
+            (staging/"manifest.json").write_bytes(canonical(m));validate_directory(staging)
+            if native is None:staging.rename(args.output)
+            else:native.finalize(work,staging,args.output)
+            print(f"Built source {generation[:12]}: {len(accepted)} paths, {dict(failures)}, {sum(x['bytes'] for x in files.values())} bytes",flush=True)
         finally:
             if staging.exists():shutil.rmtree(staging)
 
