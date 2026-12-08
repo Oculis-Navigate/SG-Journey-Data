@@ -1,0 +1,80 @@
+name: Build Native Journey data
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a qualified native prerelease (separate from legacy latest)
+        required: true
+        type: boolean
+        default: false
+  schedule:
+    - cron: '47 20 * * 0'
+permissions:
+  contents: read
+concurrency:
+  group: journey-native-data-generation
+  cancel-in-progress: false
+jobs:
+  candidate:
+    name: Native graph and full transfer parity (read only)
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'workflow_dispatch' && !inputs.publish) ||
+       (github.event_name == 'schedule' && vars.SG_JOURNEY_NATIVE_AUTO_BUILD == 'true'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/build-native-candidate
+      - name: Remove scratch
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/native-candidate" "$RUNNER_TEMP/native-previous"
+  publish:
+    name: Publish immutable native prerelease
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' && inputs.publish &&
+      vars.SG_JOURNEY_NATIVE_PUBLICATION_APPROVED == 'true'
+    environment: journey-native-data-production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/build-native-candidate
+        id: candidate
+      - name: Publish complete validated assets
+        if: steps.candidate.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/native-candidate"
+          python3 native_journey_data.py validate "$root" --for-publication
+          id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["generationID"])' "$root/manifest.json")
+          # Never replace an existing tag or move the legacy latest release.
+          gh release create "native-$id" --target "$GITHUB_SHA" --title "Native Journey ${id:0:12}" --notes 'Source-bound OCOTPC03 walking graph and compatible transfer costs; exhaustive serial OTP/Swift cost parity checked. Fixed ordinary WALK, not verified step-free guidance. Native prerelease requires a compatible app consumer. See manifest.json for attribution, provenance and limits.' --prerelease --latest=false \
+            "$root/manifest.json" "$root/source-manifest.json" "$root/graph-manifest.json" \
+            "$root/nodes.json" "$root/transfer-costs.json" "$root/bus-running-times.json" \
+            "$root/otp-compact.bin.gz" "$root/otp-areas.json.gz"
+      - name: Remove scratch
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/native-candidate" "$RUNNER_TEMP/native-previous"
+  blocked:
+    name: Explain blocked dispatch
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      (github.ref != 'refs/heads/main' ||
+       (inputs.publish && vars.SG_JOURNEY_NATIVE_PUBLICATION_APPROVED != 'true'))
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          echo 'Use protected main. Publishing also requires SG_JOURNEY_NATIVE_PUBLICATION_APPROVED=true and approval in journey-native-data-production.'
+          exit 1

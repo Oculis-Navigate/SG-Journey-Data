@@ -1,0 +1,63 @@
+name: Build native Journey candidate
+description: Generate the compact graph and validate all directed transfer costs with Swift
+outputs:
+  changed:
+    description: Whether a complete new native candidate was produced
+    value: ${{ steps.generation.outputs.changed }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - uses: actions/setup-java@v5
+      with:
+        distribution: temurin
+        java-version: '25'
+    - shell: bash
+      run: |
+        set -euo pipefail
+        swiftc --version
+        python3 -m unittest discover -s tests -v
+        python3 native_journey_data.py check-reader
+    - name: Find previous native prerelease
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$RUNNER_TEMP/native-previous"
+        tag=$(gh release list --exclude-drafts --limit 100 --json tagName,isPrerelease,publishedAt --jq '[.[] | select(.isPrerelease and (.tagName | startswith("native-")))] | sort_by(.publishedAt) | last | .tagName // ""')
+        if [[ -n "$tag" ]]; then
+          [[ "$tag" =~ ^native-[0-9a-f]{64}$ ]]
+          gh release download "$tag" --pattern manifest.json --pattern source-manifest.json --dir "$RUNNER_TEMP/native-previous"
+          python3 - "$tag" <<'PY'
+        import os,pathlib,sys
+        from native_journey_data import previous_release
+        m=previous_release(pathlib.Path(os.environ['RUNNER_TEMP'])/'native-previous')
+        if sys.argv[1] != 'native-'+m['generationID']: raise SystemExit('Previous native tag/manifest mismatch')
+        PY
+        fi
+    - name: Generate bound graph and transfer data
+      id: generation
+      shell: bash
+      run: |
+        set -euo pipefail
+        args=()
+        if [[ -f "$RUNNER_TEMP/native-previous/manifest.json" ]]; then
+          args+=(--previous-manifest "$RUNNER_TEMP/native-previous")
+        fi
+        python3 native_journey_data.py build --output "$RUNNER_TEMP/native-candidate" "${args[@]}"
+        if [[ ! -d "$RUNNER_TEMP/native-candidate" ]]; then
+          echo 'changed=false' >> "$GITHUB_OUTPUT"
+          echo 'Compatible native source generation unchanged.' >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+        python3 native_journey_data.py validate "$RUNNER_TEMP/native-candidate" "${args[@]}"
+        python3 - <<'PY'
+        import json,os,pathlib
+        m=json.loads((pathlib.Path(os.environ['RUNNER_TEMP'])/'native-candidate/manifest.json').read_bytes())
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+            f.write('## Qualified native Journey candidate\n\n```json\n'+json.dumps(m,indent=2,sort_keys=True)+'\n```\n')
+        PY
+        echo 'changed=true' >> "$GITHUB_OUTPUT"
