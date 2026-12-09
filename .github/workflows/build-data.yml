@@ -1,4 +1,4 @@
-name: Build Legacy Journey Data
+name: Build Legacy Journey Data (manual compatibility)
 on:
   workflow_dispatch:
     inputs:
@@ -7,8 +7,6 @@ on:
         type: boolean
         required: true
         default: false
-  schedule:
-    - cron: '17 20 * * 0'
 permissions:
   contents: read
 concurrency:
@@ -19,9 +17,7 @@ jobs:
     name: Validate candidate (read only)
     if: >-
       github.ref == 'refs/heads/main' &&
-      ((github.event_name == 'workflow_dispatch' && !inputs.publish) ||
-       (github.event_name == 'schedule' && vars.LEGACY_AUTO_BUILD == 'true' &&
-        (vars.LEGACY_AUTO_PUBLISH != 'true' || vars.ALLOW_LEGACY_RELEASE != 'true')))
+      github.event_name == 'workflow_dispatch' && !inputs.publish
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -37,9 +33,8 @@ jobs:
     name: Publish derived release
     if: >-
       github.ref == 'refs/heads/main' &&
-      vars.ALLOW_LEGACY_RELEASE == 'true' &&
-      ((github.event_name == 'workflow_dispatch' && inputs.publish) ||
-       (github.event_name == 'schedule' && vars.LEGACY_AUTO_BUILD == 'true' && vars.LEGACY_AUTO_PUBLISH == 'true'))
+      github.event_name == 'workflow_dispatch' && inputs.publish &&
+      vars.ALLOW_LEGACY_RELEASE == 'true'
     environment: legacy-release
     runs-on: ubuntu-latest
     timeout-minutes: 30
