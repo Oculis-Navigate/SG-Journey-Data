@@ -2,6 +2,10 @@ name: Build On-Device Journey Data
 on:
   workflow_dispatch:
     inputs:
+      bus_tag:
+        description: Optional SG-Bus-Data lta-v1-… pin (blank resolves the latest stable LTA pack once)
+        type: string
+        required: false
       publish:
         description: Publish a qualified native prerelease (separate from legacy latest)
         required: true
@@ -29,6 +33,8 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/build-native-candidate
+        with:
+          bus-tag: ${{ inputs.bus_tag }}
       - name: Remove scratch
         if: always()
         run: rm -rf "$RUNNER_TEMP/native-candidate" "$RUNNER_TEMP/native-previous"
@@ -50,6 +56,8 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/build-native-candidate
         id: candidate
+        with:
+          bus-tag: ${{ inputs.bus_tag }}
       - name: Publish complete validated assets
         if: steps.candidate.outputs.changed == 'true'
         env:

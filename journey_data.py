@@ -26,6 +26,7 @@ import urllib.request
 import zipfile
 from rail_network import fingerprint_archive, fingerprint_valid, LEGACY_BINDINGS
 import station_timing
+import bus_reference
 
 BROKER = "https://oculis-bus.oculis-dev.workers.dev"
 RAIL_REPO = "Oculis-Navigate/SG-Rail-Data"
@@ -36,7 +37,6 @@ OTP_URL = f"https://repo.maven.apache.org/maven2/org/opentripplanner/otp-shaded/
 OTP_SHA = "6bcd699f9a5d3f4f1ef213aa9a629ac2e808fb771fef3ba137df6c8e56f6b9ff"
 CONFIG = {"gtfsDefaults": {"blockBasedInterlining": False}}
 SCHEMA = 1
-REFERENCE_TTL = 604800
 SGT = dt.timezone(dt.timedelta(hours=8))
 ASSETS = ("nodes.json", "transfer-costs.json", "bus-running-times.json")
 
@@ -85,22 +85,11 @@ def get(url, limit, redirects=()):
         raise BuildError(f"source {u.hostname}{u.path} unavailable; retain previous generation") from None
 
 
-def page_rows(endpoint, cap):
-    rows, oldest = [], time.time()
-    for _ in range(256):
-        raw, headers = get(f"{BROKER}/bus/{endpoint}?skip={len(rows)}", 4*1024*1024)
-        try:
-            stamp = float(headers["X-Oculis-Fetched-At"])
-        except (KeyError, TypeError, ValueError):
-            raise BuildError("missing broker acquisition timestamp") from None
-        require(math.isfinite(stamp) and -5 <= time.time()-stamp <= REFERENCE_TTL+45, "stale reference acquisition")
-        oldest = min(oldest, stamp)
-        part = json.loads(raw).get("value")
-        require(isinstance(part, list) and len(part) <= 500 and len(rows)+len(part) <= cap, "invalid reference page")
-        rows.extend(part)
-        if len(part) < 500:
-            return rows, oldest
-    raise BuildError("reference pagination limit")
+def bus_release(pinned=None):
+    tag, manifest, rows = bus_reference.load(get, pinned)
+    bus, grouped, profiles = bus_snapshot(rows['stops'], rows['calls'], rows['services'])
+    require(bus_routing_fingerprint(bus) == manifest['busRoutingFingerprint'], 'Bus release routing fingerprint mismatch')
+    return tag, manifest, bus, grouped, profiles
 
 
 def stopcode(code):
@@ -562,7 +551,7 @@ def build(args, *, native=None):
     if args.rail_archive:
         gtfs=args.rail_archive.read_bytes()
     else:gtfs,_=get(BROKER+"/rail/schedule",16*1024*1024)
-    # Fail cheaply on incompatible train inputs before acquiring all Bus pages/graph.
+    # Fail cheaply on incompatible train inputs before acquiring the Bus pack/graph.
     rail,service_date=rail_nodes(manifest_raw,rail_assets,gtfs)
     station_facts,boarding_options=station_timing.facts(json.loads(rail_assets["stage1-stations.json"]),gtfs)
     rail_network = fingerprint_archive(gtfs)
@@ -574,8 +563,8 @@ def build(args, *, native=None):
             info = next(csv.DictReader(io.TextIOWrapper(z.open("feed_info.txt"),encoding="utf-8-sig")))
             start = info.get("feed_start_date", "")
             if start: service_date = max(service_date, dt.datetime.strptime(start,"%Y%m%d").date().isoformat())
-    stops,stops_at=page_rows("stops",20000);calls,calls_at=page_rows("routes",100000);services,services_at=page_rows("services",5000)
-    bus,grouped,profiles=bus_snapshot(stops,calls,services)
+    bus_tag, bus_meta, bus, grouped, profiles = bus_release(args.bus_tag)
+    print('Verified SG-Bus-Data:', bus_tag, bus_meta['busRoutingFingerprint'], flush=True)
     buses=[{"id":"bus:"+s["BusStopCode"],"kind":"bus","stopCode":s["BusStopCode"],"coordinate":coord(s["Latitude"],s["Longitude"])} for s in bus["stops"]]
     nodes=sorted(buses+rail,key=lambda n:n["id"])
     priors,timing_counts=bus_priors(grouped,profiles)
@@ -583,8 +572,10 @@ def build(args, *, native=None):
     with tempfile.TemporaryDirectory(prefix="sg-journey-build-") as name:
         work=pathlib.Path(name);graph=work/"graph";graph.mkdir()
         osm=args.osm.read_bytes() if args.osm else get(OSM_URL,100*1024*1024)[0]
-        inputs={"builderSHA256":sha(pathlib.Path(__file__).read_bytes()+pathlib.Path(__file__).with_name("rail_network.py").read_bytes()+pathlib.Path(__file__).with_name("station_timing.py").read_bytes()),"busSourceSHA256":sha(canonical(bus)),"railRelease":tag,"railManifestSHA256":sha(manifest_raw),"railNetworkFingerprint":rail_network,"osmSHA256":sha(osm),"otpSHA256":OTP_SHA,"otpBuildConfigSHA256":sha(canonical(CONFIG)),"walkingRadiusMetres":args.radius,"sampleLimit":args.sample_pairs,"historicalRailArchive":args.rail_archive is not None}
-        inputs["busRoutingFingerprint"]=bus_routing_fingerprint(bus)
+        inputs={"builderSHA256":sha(pathlib.Path(__file__).read_bytes()+pathlib.Path(__file__).with_name("rail_network.py").read_bytes()+pathlib.Path(__file__).with_name("station_timing.py").read_bytes()+pathlib.Path(bus_reference.__file__).read_bytes()),"railRelease":tag,"railManifestSHA256":sha(manifest_raw),"railNetworkFingerprint":rail_network,"osmSHA256":sha(osm),"otpSHA256":OTP_SHA,"otpBuildConfigSHA256":sha(canonical(CONFIG)),"walkingRadiusMetres":args.radius,"sampleLimit":args.sample_pairs,"historicalRailArchive":args.rail_archive is not None}
+        # The graph depends on routing facts, not a renamed stop or reacquisition.
+        # Exact release provenance is still hashed into the source manifest below.
+        inputs["busRoutingFingerprint"] = bus_meta['busRoutingFingerprint']
         inputs["stationTimingModel"]=station_timing.MODEL
         if native is not None:inputs["nativeWalkingBuilder"]=native.identity
         generation=sha(canonical(inputs))
@@ -643,9 +634,9 @@ def build(args, *, native=None):
             files={}
             for file,payload in payloads.items():
                 raw=canonical(payload);(staging/file).write_bytes(raw);files[file]={"sha256":sha(raw),"bytes":len(raw)}
-            m={"schemaVersion":SCHEMA,"generationID":generation,"inputs":inputs,"buildRailScheduleSHA256":rail_schedule_sha,"walkDate":service_date,"assets":files,"coverage":{"nodes":len(nodes),"walkingPairs":len(candidates),"walkingEdges":len(accepted),"unavailableWalking":dict(failures),"busTiming":timing_counts},"oldestBusPageAt":dt.datetime.fromtimestamp(min(stops_at,calls_at,services_at),dt.timezone.utc).isoformat(),"createdAt":dt.datetime.now(dt.timezone.utc).isoformat(),"publicationCandidate":not args.sample_pairs and not args.rail_archive,"attribution":["LTA DataMall","SG-Rail-Data","© OpenStreetMap contributors (ODbL)","BBBike extract",f"OpenTripPlanner {OTP_VERSION}"],"limits":["Modelled timing; not actual vehicle schedules or physical accessibility.","Directed outdoor transfer radius is a search bound.","Indoor costs are structural estimates from platform/concourse levels and horizontal separation, not routed indoor geometry, surveyed distance or verified accessibility. Coincident same-level transfers use a positive estimated allowance, not confirmed cross-platform links.","Retiming, opening hours and live operations must be checked at use."]}
+            m={"schemaVersion":SCHEMA,"generationID":generation,"inputs":inputs,"buildRailScheduleSHA256":rail_schedule_sha,"walkDate":service_date,"assets":files,"coverage":{"nodes":len(nodes),"walkingPairs":len(candidates),"walkingEdges":len(accepted),"unavailableWalking":dict(failures),"busTiming":timing_counts},"busRelease":bus_tag,"busSourceSHA256":bus_meta['sourceSHA256'],"oldestBusPageAt":dt.datetime.fromtimestamp(bus_meta['oldestPageAt'],dt.timezone.utc).isoformat(),"createdAt":dt.datetime.now(dt.timezone.utc).isoformat(),"publicationCandidate":not args.sample_pairs and not args.rail_archive,"attribution":["LTA DataMall","SG-Bus-Data","SG-Rail-Data","© OpenStreetMap contributors (ODbL)","BBBike extract",f"OpenTripPlanner {OTP_VERSION}"],"limits":["Modelled timing; not actual vehicle schedules or physical accessibility.","Directed outdoor transfer radius is a search bound.","Indoor costs are structural estimates from platform/concourse levels and horizontal separation, not routed indoor geometry, surveyed distance or verified accessibility. Coincident same-level transfers use a positive estimated allowance, not confirmed cross-platform links.","Retiming, opening hours and live operations must be checked at use."]}
             m["coverage"].update({"nodeKinds":dict(collections.Counter(n["kind"] for n in nodes)),"walkingByDirection":walking_coverage(nodes,candidates,accepted),"busRoutePatterns":len(grouped),"stationTiming":dict(collections.Counter(r[6]["kind"] for r in accepted if len(r)==7))})
-            m["sourceLinks"]={"LTA DataMall": "https://datamall.lta.gov.sg/content/datamall/en/dynamic-data.html", "Singapore Open Data Licence": "https://data.gov.sg/open-data-licence", "LTA API terms": "https://datamall.lta.gov.sg/content/datamall/en/api-terms-of-service.html", "SG-Rail-Data": f"https://github.com/{RAIL_REPO}/releases/tag/{tag}", "SgWiki rail source": "https://sgwiki.miraheze.org/", "OneMap data licence": "https://www.onemap.gov.sg/legal/opendatalicence.html", "OpenStreetMap": "https://www.openstreetmap.org/copyright", "Open Database License": "https://opendatacommons.org/licenses/odbl/1-0/", "BBBike Singapore": OSM_URL}
+            m["sourceLinks"]={"SG-Bus-Data": f"https://github.com/{bus_reference.REPO}/releases/tag/{bus_tag}", "LTA DataMall": "https://datamall.lta.gov.sg/content/datamall/en/dynamic-data.html", "Singapore Open Data Licence": "https://data.gov.sg/open-data-licence", "LTA API terms": "https://datamall.lta.gov.sg/content/datamall/en/api-terms-of-service.html", "SG-Rail-Data": f"https://github.com/{RAIL_REPO}/releases/tag/{tag}", "SgWiki rail source": "https://sgwiki.miraheze.org/", "OneMap data licence": "https://www.onemap.gov.sg/legal/opendatalicence.html", "OpenStreetMap": "https://www.openstreetmap.org/copyright", "Open Database License": "https://opendatacommons.org/licenses/odbl/1-0/", "BBBike Singapore": OSM_URL}
             m["licenceNotices"]={"transfer-costs.json":"Contains information from OpenStreetMap contributors, available under the Open Database Licence (ODbL) 1.0; public machine-readable walking-cost data and build method. See sourceLinks.","nodes.json":"Public LTA DataMall and SG-Rail-Data identities/coordinates; source licence and attribution apply, including OneMap/SgWiki upstream sources.","bus-running-times.json":"Contains derived information from LTA DataMall Bus Routes, Bus Stops and Bus Services, available under Singapore Open Data Licence 1.0. See oldestBusPageAt, createdAt and sourceLinks. Estimates, not LTA timetables."}
             (staging/"manifest.json").write_bytes(canonical(m));validate_directory(staging)
             if native is None:staging.rename(args.output)
@@ -658,6 +649,7 @@ def build(args, *, native=None):
 def main():
     ap=argparse.ArgumentParser(description=__doc__);sub=ap.add_subparsers(dest="command",required=True)
     b=sub.add_parser("build");b.add_argument("--output",type=pathlib.Path,required=True);b.add_argument("--previous-manifest",type=pathlib.Path);b.add_argument("--rail-archive",type=pathlib.Path,help="Explicit compatible historical input, never publishable");b.add_argument("--osm",type=pathlib.Path);b.add_argument("--otp-jar",type=pathlib.Path);b.add_argument("--java",default="java");b.add_argument("--radius",type=int,default=500,choices=(300,500,800,1000));b.add_argument("--port",type=int,default=19121);b.add_argument("--startup-timeout",type=int,default=600,help="Maximum seconds for OTP graph startup");b.add_argument("--sample-pairs",type=int,default=0,help="Deterministic research sample; never publishable")
+    b.add_argument('--bus-tag',help='Pin an SG-Bus-Data lta-v1-<manifest SHA256> release; default: resolve the latest stable release once')
     v=sub.add_parser("validate");v.add_argument("directory",type=pathlib.Path);v.add_argument("--for-publication",action="store_true")
     r=sub.add_parser("review");r.add_argument("directory",type=pathlib.Path);r.add_argument("--previous-manifest",type=pathlib.Path)
     args=ap.parse_args()
