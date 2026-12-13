@@ -188,6 +188,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__);subs=p.add_subparsers(dest='command',required=True)
     b=subs.add_parser('build');b.add_argument('--output',type=pathlib.Path,required=True);b.add_argument('--previous-manifest',type=pathlib.Path,help='Directory with previous native manifest.json and source-manifest.json');b.add_argument('--java',default='java');b.add_argument('--swiftc',default='swiftc');b.add_argument('--port',type=int,default=19121);b.add_argument('--startup-timeout',type=int,default=600);b.add_argument('--radius',type=int,default=500,choices=(300,500,800,1000));b.set_defaults(sample_pairs=0,rail_archive=None,osm=None,otp_jar=None)
     v=subs.add_parser('validate');v.add_argument('directory',type=pathlib.Path);v.add_argument('--previous-manifest',type=pathlib.Path);v.add_argument('--swiftc',default='swiftc');v.add_argument('--for-publication',action='store_true')
+    b.add_argument('--bus-tag',help='Pin an SG-Bus-Data lta-v1-<manifest SHA256> release; default: resolve the latest stable release once')
     c=subs.add_parser('check-reader');c.add_argument('--swiftc',default='swiftc')
     a=p.parse_args()
     try:

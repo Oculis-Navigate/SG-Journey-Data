@@ -1,5 +1,10 @@
 name: Build native Journey candidate
 description: Generate the compact graph and validate all directed transfer costs with Swift
+inputs:
+  bus-tag:
+    description: Optional immutable SG-Bus-Data release tag
+    required: false
+    default: ''
 outputs:
   changed:
     description: Whether a complete new native candidate was produced
@@ -41,23 +46,36 @@ runs:
     - name: Generate bound graph and transfer data
       id: generation
       shell: bash
+      env:
+        BUS_TAG: ${{ inputs.bus-tag }}
       run: |
         set -euo pipefail
-        args=()
-        if [[ -f "$RUNNER_TEMP/native-previous/manifest.json" ]]; then
-          args+=(--previous-manifest "$RUNNER_TEMP/native-previous")
+        build=(build --output "$RUNNER_TEMP/native-candidate")
+        validate=(validate "$RUNNER_TEMP/native-candidate")
+        # Only build resolves remote inputs. Validation reads the pin from the candidate.
+        if [[ -n "$BUS_TAG" ]]; then
+          [[ "$BUS_TAG" =~ ^lta-v1-[0-9a-f]{64}$ ]] || { echo 'Invalid LTA tag'; exit 1; }
+          build+=(--bus-tag "$BUS_TAG")
         fi
-        python3 native_journey_data.py build --output "$RUNNER_TEMP/native-candidate" "${args[@]}"
+        if [[ -f "$RUNNER_TEMP/native-previous/manifest.json" ]]; then
+          build+=(--previous-manifest "$RUNNER_TEMP/native-previous")
+          validate+=(--previous-manifest "$RUNNER_TEMP/native-previous")
+        fi
+        python3 native_journey_data.py "${build[@]}"
         if [[ ! -d "$RUNNER_TEMP/native-candidate" ]]; then
           echo 'changed=false' >> "$GITHUB_OUTPUT"
           echo 'Compatible native source generation unchanged.' >> "$GITHUB_STEP_SUMMARY"
           exit 0
         fi
-        python3 native_journey_data.py validate "$RUNNER_TEMP/native-candidate" "${args[@]}"
+        python3 native_journey_data.py "${validate[@]}"
         python3 - <<'PY'
         import json,os,pathlib
-        m=json.loads((pathlib.Path(os.environ['RUNNER_TEMP'])/'native-candidate/manifest.json').read_bytes())
+        root=pathlib.Path(os.environ['RUNNER_TEMP'])/'native-candidate'
+        m=json.loads((root/'manifest.json').read_bytes())
+        bus=json.loads((root/'source-manifest.json').read_bytes())['busRelease']
+        if os.environ['BUS_TAG'] and bus != os.environ['BUS_TAG']:
+            raise SystemExit('Bus release does not match requested pin')
         with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
-            f.write('## Qualified native Journey candidate\n\n```json\n'+json.dumps(m,indent=2,sort_keys=True)+'\n```\n')
+            f.write('## Qualified native Journey candidate\n\nBus input: `'+bus+'`\n\n```json\n'+json.dumps(m,indent=2,sort_keys=True)+'\n```\n')
         PY
         echo 'changed=true' >> "$GITHUB_OUTPUT"
