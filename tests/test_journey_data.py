@@ -142,6 +142,38 @@ class Tests(unittest.TestCase):
         with patch("urllib.request.urlopen",side_effect=OSError("not ready")):
             self.assertFalse(j.otp_ready(19121,{"1:A"}))
 
+    def test_validate_ew4_concourse_minimum_and_cross_platform_control(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=pathlib.Path(d)
+            nodes=[dict(id='platform:tanah-merah/'+stop,kind='platform',station='tanah-merah',
+                        stopID=stop,coordinate=[1.3,103.8]) for stop in ['CG_A','CG_B','EW4_A','EW4_B']]
+            inputs=dict(walkingRadiusMetres=500,sampleLimit=0,historicalRailArchive=True,stationTimingModel=j.station_timing.MODEL)
+            edges=[]
+            for a,b in j.pairs(nodes,500):
+                separate={a,b} in ({0,2},{1,2})
+                edges.append([a,b,36,150 if separate else 60,None,None,
+                              dict(kind='transfer',floorTransitions=2 if separate else 0,
+                                   spreadSeconds=50 if separate else 60,horizontalSeparationMetres=0)])
+            def validate():
+                assets={}
+                for name,value in [('nodes.json',nodes),('bus-running-times.json',dict(schemaVersion=1,routes=[])),
+                                   ('transfer-costs.json',dict(schemaVersion=1,basis=j.station_timing.BASIS,edges=edges))]:
+                    raw=j.canonical(value);(path/name).write_bytes(raw);assets[name]=dict(bytes=len(raw),sha256=j.sha(raw))
+                coverage=dict(nodes=4,walkingPairs=12,walkingEdges=12,unavailableWalking={},busTiming={},stationTiming={'transfer':12})
+                manifest=dict(schemaVersion=1,inputs=inputs,generationID=j.sha(j.canonical(inputs)),
+                              publicationCandidate=False,assets=assets,coverage=coverage)
+                (path/'manifest.json').write_bytes(j.canonical(manifest))
+                j.validate_directory(path)
+            validate()
+            row=next(e for e in edges if e[:2]==[0,2])
+            row[3]=120
+            with self.assertRaisesRegex(j.BuildError,'formula mismatch'):validate()
+            row[3]=150;row[6]['floorTransitions']=0
+            with self.assertRaisesRegex(j.BuildError,'EW4 concourse'):validate()
+            row[6]['floorTransitions']=2
+            next(e for e in edges if e[:2]==[3,0])[3]=150
+            with self.assertRaisesRegex(j.BuildError,'formula mismatch'):validate()
+
     def test_manifest_hash_coverage_and_candidate_gate(self):
         with tempfile.TemporaryDirectory() as d:
             p=pathlib.Path(d);inputs={"walkingRadiusMetres":500,"sampleLimit":1,"historicalRailArchive":True,"stationTimingModel":j.station_timing.MODEL}

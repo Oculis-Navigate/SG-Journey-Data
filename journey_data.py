@@ -476,8 +476,10 @@ def validate_directory(path):
             info=row[6];kind=info["kind"];floors=info["floorTransitions"];spread=info["spreadSeconds"];horizontal=info["horizontalSeparationMetres"]
             allowed={"access"} if u["kind"]=="entrance" else {"egress"} if v["kind"]=="entrance" else {"transfer","unpaidTransfer"}
             require(kind in allowed and type(floors) is int and 0<=floors<=30 and type(spread) is int and 30<=spread<=86400 and type(horizontal) in (int,float) and abs(horizontal-metres(u["coordinate"],v["coordinate"]))<=.02,"invalid station estimate")
-            model=station_timing.MODEL
-            require(d==max(model["minimumHorizontalMetres"],math.ceil(metres(u["coordinate"],v["coordinate"]))) and s==math.ceil(d*10/model["horizontalDecimetresPerSecond"])+floors*model["secondsPerFloor"]+model["orientationSeconds"]+(model["unpaidGateSeconds"] if kind=="unpaidTransfer" else 0),"station timing formula mismatch")
+            separate=station_timing.reviewed_island_edge(u,v)
+            require(not separate or (kind=='transfer' and floors==2),"invalid EW4 concourse transfer")
+            require(d==max(station_timing.MODEL["minimumHorizontalMetres"],math.ceil(metres(u["coordinate"],v["coordinate"])))
+                    and s==station_timing.duration_seconds(d,floors,kind,separate),"station timing formula mismatch")
             station_counts[kind]+=1
         else:require(len(row)==6 and d<=radius and type(sa) in (int,float) and type(sb) in (int,float) and 0<=sa<=30 and 0<=sb<=30,"invalid outdoor walking radius/snaps")
         seen.add((a,b))

@@ -33,6 +33,32 @@ class StationTimingTests(unittest.TestCase):
         self.assertEqual(row[4]['floorTransitions'],4);self.assertEqual(row[4]['kind'],'unpaidTransfer')
         self.assertGreater(row[1],250)
 
+    def test_tanah_merah_branch_requires_the_concourse_only_for_the_other_island(self):
+        st=station([('L1','concourse','EWL Concourse')],[(x,'L2',['EWL']) for x in 'ADEF'])
+        stops={'east':{'platform_code':'A'},'arriving':{'platform_code':'D / E'},
+               'departing':{'platform_code':'D/E'},'west':{'platform_code':'F'}}
+        st.update(id='tanah-merah',codes=['EW4'],gtfs_matches=[{'stop_id':'EW4','child_stop_ids':list(stops)}])
+        for item in st['platforms']:
+            if item['label'] in 'DE':item['source_group_label']='D/E'
+        pairs=s.separate_island_pairs(st,stops)
+        self.assertEqual(pairs,{('east','arriving'),('arriving','east'),('east','departing'),('departing','east')})
+        self.assertFalse(s.separate_island_pairs({**st,'id':'other'},stops))
+        opts={key:s.boarding_options(st,stop,{'EWL'}) for key,stop in stops.items()}
+        st['separate_island_pairs']=pairs
+        for a,b in [(a,b) for a in stops for b in stops if a != b]:
+            x,y=({**p(k),'station':st['id']} for k in [a,b])
+            row=s.estimate(x,y,{st['id']:st},opts)
+            self.assertEqual(row[4]['floorTransitions'],2 if (a,b) in pairs else 0)
+            self.assertEqual(row[:2],[36,150 if (a,b) in pairs else 60])
+            self.assertEqual(row[4]['spreadSeconds'],50 if (a,b) in pairs else 60)
+            self.assertEqual(row[4]['kind'],'transfer')
+        # The minimum must not truncate a longer structural estimate or
+        # change a different two-floor transfer.
+        self.assertEqual(s.duration_seconds(180,2,'transfer',True),240)
+        self.assertEqual(s.duration_seconds(36,2,'transfer',False),120)
+        st['platforms'][1]['source_group_label']=None
+        self.assertFalse(s.separate_island_pairs(st,stops))
+
     def test_direction_specific_platform_link_avoids_concourse_detour(self):
         st=station([('B1','concourse','TEL Concourse'),('B2','concourse','DTL Upper Concourse'),('B4','concourse','DTL Lower Concourse'),('B2','transfer_connection','Transfer Link between Downtown Line Platform B and Thomson–East Coast Line Platforms'),('B4','transfer_connection','Transfer Link between Downtown Line Platform A and Thomson–East Coast Line Platforms'),('B3','unpaid_link','Unpaid Link between Downtown Line Concourse')],[('A','B4',['DTL']),('B','B2',['DTL']),('C','B3',['TEL'])])
         opts={k:s.boarding_options(st,{'platform_code':label},{line}) for k,label,line in [('a','A','DTL'),('b','B','DTL'),('c','C','TEL')]}
