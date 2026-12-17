@@ -1,8 +1,8 @@
 """Shared structural indoor timing priors from reviewed rail layout and GTFS.
 
 No claim of a connected indoor geometry, measured duration, precise exit floor,
-paid-area map or step-free route. Use a versioned common parameter set; do not
-maintain station-by-station timings or infer a path across tracks from coordinates.
+paid-area map or step-free route. The reviewed EW4 concourse minimum is a
+planning allowance, not a measurement. Never infer access across tracks from pins.
 """
 import collections
 import csv
@@ -11,9 +11,10 @@ import math
 import re
 import zipfile
 
-MODEL = {"version": "station-structural-v1", "horizontalDecimetresPerSecond": 12,
+MODEL = {"version": "station-structural-v2", "horizontalDecimetresPerSecond": 12,
          "minimumHorizontalMetres": 36, "secondsPerFloor": 30,
-         "orientationSeconds": 30, "unpaidGateSeconds": 30}
+         "orientationSeconds": 30, "unpaidGateSeconds": 30,
+         "separateIslandMinimumSeconds": 150}
 BASIS = "directed-otp-outdoor-and-structural-station-v1"
 LINES = {"NS":"NSL", "EW":"EWL", "CG":"EWL", "CC":"CCL", "NE":"NEL", "DT":"DTL", "TE":"TEL", "BP":"BPLRT", "SK":"SKLRT", "PG":"PGLRT"}
 NAMES = {"NSL": ("nsl", "northsouthline"), "EWL": ("ewl", "eastwestline"), "CCL": ("ccl", "circleline"), "NEL": ("nel", "northeastline"), "DTL": ("dtl", "downtownline"), "TEL": ("tel", "thomsoneastcoastline"), "BPLRT": ("bplrt", "bukitpanjanglrt"), "SKLRT": ("sklrt", "sengkanglrt"), "PGLRT": ("pglrt", "punggollrt")}
@@ -65,6 +66,24 @@ def boarding_options(station,row,lines):
     return sorted(set(out))
 
 
+def separate_island_pairs(station,stops):
+    """EW4 A ↔ airport D/E goes via L1. Same-level GTFS pins cannot show that.
+
+    Use the signed groups, not a stop suffix or a station-wide time penalty.
+    See REVIEW.md, Tanah Merah branch. Do not infer a particular D/E face.
+    """
+    if station['id'] != 'tanah-merah' or 'EW4' not in station.get('codes',[]):
+        return set()
+    platforms=[p for p in station['platforms'] if p['line_keys']==['EWL'] and p['level']=='L2']
+    if ({p['label'] for p in platforms if p.get('source_group_label')=='D/E'} != {'D','E'}
+            or not any(p['label']=='A' and not p.get('source_group_label') for p in platforms)
+            or concourses(station,'EWL','L2') != ['L1']):
+        return set()
+    groups={sid:stops[sid].get('platform_code','').replace(' ','')
+            for m in station['gtfs_matches'] if m['stop_id']=='EW4' for sid in m['child_stop_ids']}
+    return {(a,b) for a in groups for b in groups if {groups[a],groups[b]}=={'A','D/E'}}
+
+
 def facts(inventory,gtfs):
     stations={s["id"]:s for s in inventory["stations"]}
     with zipfile.ZipFile(io.BytesIO(gtfs)) as z:
@@ -77,6 +96,9 @@ def facts(inventory,gtfs):
         stops={r["stop_id"]:r for r in rows("stops.txt")}
     options={}
     for sid,s in stations.items():
+        pairs=separate_island_pairs(s,stops)
+        if pairs:
+            stations[sid]={**s,'separate_island_pairs':pairs}
         for m in s["gtfs_matches"]:
             for stop in m["child_stop_ids"]:
                 options[stop]=boarding_options(s,stops[stop],members[stop])
@@ -132,6 +154,22 @@ def transfer_transitions(station,a,b,coincident):
     return floors, "unpaidTransfer" if unpaid else "transfer", False
 
 
+def reviewed_island_edge(a, b):
+    # The packaged nodes omit platform labels. Pin the exact reviewed IDs for
+    # validation only; the generator independently checks the signed groups.
+    return (a.get('station') == b.get('station') == 'tanah-merah'
+            and a['kind'] == b['kind'] == 'platform'
+            and {a['stopID'], b['stopID']} in ({'EW4_A', 'CG_A'}, {'EW4_A', 'CG_B'}))
+
+
+def duration_seconds(metres, floors, kind, separate):
+    seconds = (math.ceil(metres * 10 / MODEL['horizontalDecimetresPerSecond'])
+               + floors * MODEL['secondsPerFloor'] + MODEL['orientationSeconds'])
+    if kind == 'unpaidTransfer':
+        seconds += MODEL['unpaidGateSeconds']
+    return max(seconds, MODEL['separateIslandMinimumSeconds']) if separate else seconds
+
+
 def estimate(a,b,stations,options):
     """Return six-column cost suffix + typed estimate, or unavailable."""
     if a.get("station")!=b.get("station") or a.get("station") not in stations:return None
@@ -143,12 +181,13 @@ def estimate(a,b,stations,options):
     horizontal=distance(a["coordinate"],b["coordinate"])
     metres=max(MODEL["minimumHorizontalMetres"],math.ceil(horizontal))
     scenarios=[]
+    separate=pa and pb and (a['stopID'],b['stopID']) in s.get('separate_island_pairs',())
     for u in x:
         for v in y:
-            if pa and pb: floors,kind,short=transfer_transitions(s,u,v,horizontal<1)
+            if pa and pb: floors,kind,short=transfer_transitions(s,u,v,horizontal<1 and not separate)
             else:
                 _,p,c=u if pa else v;floors=entrance_transitions(s,p,c);kind="egress" if pa else "access";short=False
-            seconds=math.ceil(metres*10/MODEL["horizontalDecimetresPerSecond"])+floors*MODEL["secondsPerFloor"]+MODEL["orientationSeconds"]+(MODEL["unpaidGateSeconds"] if kind=="unpaidTransfer" else 0)
+            seconds=duration_seconds(metres, floors, kind, separate)
             scenarios.append((seconds,floors,kind,short))
     # Use the slower plausible structural variant; do not choose the fastest
     # direction-specific floor when the published platform group is ambiguous.
