@@ -53,6 +53,10 @@ The source manifest records `busRelease`, `busSourceSHA256`, `oldestBusPageAt` a
 
 ### GitHub Actions setup
 
+Both build actions pass the job’s built-in `github.token` as `JOURNEY_RELEASE_TOKEN` for release discovery. No personal token, additional secret or changes in the public Rail and Bus repositories are needed. Local builds remain anonymous by default. Only the exact SG-Rail-Data and SG-Bus-Data release API lookups (including a validated Bus tag) receive the header. Redirects are disallowed for those lookups. Asset downloads, the broker and other sources remain unauthenticated.
+
+Release lookups make at most three attempts for transient failures or confirmed rate limits. A wait over 60 seconds stops the build rather than retrying early. A rejected credential or a 403 without rate-limit evidence stops immediately; there is no anonymous retry. Source compatibility and publication checks still apply.
+
 Repository Actions variables (only the exact value `true` enables a gate):
 
 | Variable | Purpose |

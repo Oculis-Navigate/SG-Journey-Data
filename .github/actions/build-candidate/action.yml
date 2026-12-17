@@ -30,13 +30,17 @@ runs:
     - name: Generate changed inputs only
       id: generation
       shell: bash
+      env:
+        JOURNEY_RELEASE_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
+        : "${JOURNEY_RELEASE_TOKEN:?Missing Actions token for release discovery}"
         args=()
         if [[ -f "$RUNNER_TEMP/previous/manifest.json" ]]; then
           args+=(--previous-manifest "$RUNNER_TEMP/previous/manifest.json")
         fi
         python3 journey_data.py build --output "$RUNNER_TEMP/candidate" "${args[@]}"
+        unset JOURNEY_RELEASE_TOKEN
         if [[ ! -d "$RUNNER_TEMP/candidate" ]]; then
           echo 'changed=false' >> "$GITHUB_OUTPUT"
           echo 'Compatible source generation unchanged.' >> "$GITHUB_STEP_SUMMARY"

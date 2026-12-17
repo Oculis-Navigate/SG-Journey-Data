@@ -12,6 +12,7 @@ import http.client
 import io
 import json
 import math
+import os
 import pathlib
 import re
 import shutil
@@ -30,6 +31,10 @@ import bus_reference
 
 BROKER = "https://oculis-bus.oculis-dev.workers.dev"
 RAIL_REPO = "Oculis-Navigate/SG-Rail-Data"
+RAIL_LATEST = f"https://api.github.com/repos/{RAIL_REPO}/releases/latest"
+# Consume the build-only variable before the native CLI starts Java or Swift.
+# Never pick up a developer's ambient gh credentials.
+_RELEASE_TOKEN = os.environ.pop('JOURNEY_RELEASE_TOKEN', '')
 OSM_URL = "https://download.bbbike.org/osm/bbbike/Singapore/Singapore.osm.pbf"
 # OTP 2.8.x can stall expanding turn restrictions (upstream #6896, fixed by #6908).
 OTP_VERSION = "2.9.0"
@@ -68,21 +73,82 @@ class PublicRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def is_release_lookup(url):
+    if url in (RAIL_LATEST, bus_reference.API + 'latest'):
+        return True
+    prefix = bus_reference.API + 'tags/'
+    return url.startswith(prefix) and bus_reference.TAG.fullmatch(url[len(prefix):]) is not None
+
+
+def release_http_error(error, backoff):
+    """Return a safe diagnostic and retry delay. Never log response bodies or headers."""
+    code, headers = error.code, error.headers or {}
+    retry = headers.get('Retry-After')
+    exhausted = headers.get('X-RateLimit-Remaining') == '0'
+    limited = code == 429 or (code == 403 and (retry is not None or exhausted))
+    if code == 403 and not limited:
+        # GitHub can report a limit without a Retry-After header.
+        try:
+            message = error.read(4096).lower()
+            limited = b'secondary rate limit' in message or b'api rate limit exceeded' in message
+        except (OSError, http.client.HTTPException):
+            pass
+    if limited:
+        reason = 'GitHub rate limit'
+    elif code in (408, 500, 502, 503, 504):
+        reason = 'transient GitHub API error'
+    elif code in (401, 403):
+        return 'GitHub access denied; check token permissions or policy', None
+    else:
+        return 'GitHub release lookup failed', None
+    # Honour both GitHub limits when present. Without either, wait at least
+    # a minute for secondary throttling rather than immediately retrying.
+    waits = []
+    if retry is not None:
+        if not re.fullmatch(r'[0-9]{1,12}', retry):
+            return reason + '; invalid Retry-After', None
+        waits.append(int(retry))
+    reset = headers.get('X-RateLimit-Reset', '')
+    if exhausted and re.fullmatch(r'[0-9]{1,12}', reset):
+        waits.append(int(reset) - int(time.time()) + 1)
+    return reason, max(1, max(waits, default=60 if limited else backoff))
+
+
 def get(url, limit, redirects=()):
     u = urllib.parse.urlsplit(url)
     require(u.scheme == "https" and not u.username and not u.password and u.port in (None, 443), "invalid public source URL")
-    opener = urllib.request.build_opener(PublicRedirect(set(redirects)))
-    req = urllib.request.Request(url, headers={"User-Agent": "SG-Journey-Data/1.0 (Oculis public transit build)"})
-    try:
-        with opener.open(req, timeout=45) as response:
-            require(response.status == 200, "non-success source response")
-            raw = response.read(limit + 1)
-            require(len(raw) <= limit, "source byte limit exceeded")
-            return raw, response.headers
-    except urllib.error.HTTPError as e:
-        raise BuildError(f"source {u.hostname}{u.path}: HTTP {e.code}; retain previous generation") from None
-    except (OSError, TimeoutError):
-        raise BuildError(f"source {u.hostname}{u.path} unavailable; retain previous generation") from None
+    lookup = is_release_lookup(url)
+    opener = urllib.request.build_opener(PublicRedirect(set() if lookup else set(redirects)))
+    source = f'source {u.hostname}{u.path}'
+    if lookup:
+        source += ' (authenticated)' if _RELEASE_TOKEN else ' (anonymous)'
+    attempts = 3 if lookup else 1
+    for attempt in range(attempts):
+        req = urllib.request.Request(url, headers={"User-Agent": "SG-Journey-Data/1.0 (Oculis public transit build)"})
+        if lookup and _RELEASE_TOKEN:
+            req.add_unredirected_header('Authorization', 'Bearer ' + _RELEASE_TOKEN)
+        delay = 2 ** attempt
+        try:
+            with opener.open(req, timeout=45) as response:
+                require(response.status == 200, "non-success source response")
+                raw = response.read(limit + 1)
+                require(len(raw) <= limit, "source byte limit exceeded")
+                return raw, response.headers
+        except urllib.error.HTTPError as error:
+            with error:
+                failure = f'HTTP {error.code}'
+                if lookup:
+                    reason, delay = release_http_error(error, delay)
+                    failure += ': ' + reason
+        except (OSError, http.client.HTTPException):
+            failure = 'unavailable'
+        if delay is not None and delay > 60:
+            failure += f'; requested wait {delay}s exceeds 60s budget'
+            delay = None
+        if delay is None or attempt + 1 == attempts:
+            raise BuildError(f'{source}: {failure}; retain previous generation')
+        print(f'{source}: {failure}; retrying in {delay}s ({attempt + 2}/{attempts})', flush=True)
+        time.sleep(delay)
 
 
 def bus_release(pinned=None):
@@ -235,7 +301,7 @@ def compact_json_bytes(raw):
 
 
 def rail_release():
-    data,_=get(f"https://api.github.com/repos/{RAIL_REPO}/releases/latest",512*1024)
+    data,_=get(RAIL_LATEST,512*1024)
     release=json.loads(data);tag=release.get("tag_name","")
     require(re.fullmatch(r"data-v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]+",tag) and not release.get("draft") and not release.get("prerelease"),"unapproved rail release")
     base=f"https://github.com/{RAIL_REPO}/releases/download/{tag}/"

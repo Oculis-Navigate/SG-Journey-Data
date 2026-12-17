@@ -48,8 +48,10 @@ runs:
       shell: bash
       env:
         BUS_TAG: ${{ inputs.bus-tag }}
+        JOURNEY_RELEASE_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
+        : "${JOURNEY_RELEASE_TOKEN:?Missing Actions token for release discovery}"
         build=(build --output "$RUNNER_TEMP/native-candidate")
         validate=(validate "$RUNNER_TEMP/native-candidate")
         # Only build resolves remote inputs. Validation reads the pin from the candidate.
@@ -62,6 +64,7 @@ runs:
           validate+=(--previous-manifest "$RUNNER_TEMP/native-previous")
         fi
         python3 native_journey_data.py "${build[@]}"
+        unset JOURNEY_RELEASE_TOKEN
         if [[ ! -d "$RUNNER_TEMP/native-candidate" ]]; then
           echo 'changed=false' >> "$GITHUB_OUTPUT"
           echo 'Compatible native source generation unchanged.' >> "$GITHUB_STEP_SUMMARY"
