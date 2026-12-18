@@ -80,7 +80,7 @@ class BusConsumerTests(unittest.TestCase):
                 return self.fetch(url, *rest)
             stack.enter_context(patch.object(j, 'get', source))
             stack.enter_context(patch.object(j, 'rail_release', return_value=('data-v1', b'{}', {'stage1-stations.json': b'{}'})))
-            stack.enter_context(patch.object(j, 'rail_nodes', return_value=([], '2026-12-12')))
+            stack.enter_context(patch.object(j, 'prepare_rail', return_value=(gtfs.getvalue(), [], '2026-12-12', {})))
             stack.enter_context(patch.object(j.station_timing, 'facts', return_value=({}, {})))
             stack.enter_context(patch.object(j, 'fingerprint_archive', return_value='network'))
             stack.enter_context(redirect_stdout(io.StringIO()))
