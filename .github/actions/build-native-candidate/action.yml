@@ -1,6 +1,10 @@
 name: Build native Journey candidate
 description: Generate the compact graph and validate all directed transfer costs with Swift
 inputs:
+  rail-manifest-sha256:
+    description: Expected SHA256 of the latest stable SG-Rail-Data manifest
+    required: false
+    default: ''
   bus-tag:
     description: Optional immutable SG-Bus-Data release tag
     required: false
@@ -48,6 +52,7 @@ runs:
       shell: bash
       env:
         BUS_TAG: ${{ inputs.bus-tag }}
+        RAIL_SHA: ${{ inputs.rail-manifest-sha256 }}
         JOURNEY_RELEASE_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
@@ -55,6 +60,9 @@ runs:
         build=(build --output "$RUNNER_TEMP/native-candidate")
         validate=(validate "$RUNNER_TEMP/native-candidate")
         # Only build resolves remote inputs. Validation reads the pin from the candidate.
+        if [[ -n "$RAIL_SHA" ]]; then
+          build+=(--rail-manifest-sha256="$RAIL_SHA")
+        fi
         if [[ -n "$BUS_TAG" ]]; then
           [[ "$BUS_TAG" =~ ^lta-v1-[0-9a-f]{64}$ ]] || { echo 'Invalid LTA tag'; exit 1; }
           build+=(--bus-tag "$BUS_TAG")
@@ -75,10 +83,16 @@ runs:
         import json,os,pathlib
         root=pathlib.Path(os.environ['RUNNER_TEMP'])/'native-candidate'
         m=json.loads((root/'manifest.json').read_bytes())
-        bus=json.loads((root/'source-manifest.json').read_bytes())['busRelease']
+        source=json.loads((root/'source-manifest.json').read_bytes())
+        bus=source['busRelease']
+        rail=source['inputs']
+        if os.environ['RAIL_SHA'] and rail['railManifestSHA256'] != os.environ['RAIL_SHA']:
+            raise SystemExit('Rail manifest does not match requested pin')
         if os.environ['BUS_TAG'] and bus != os.environ['BUS_TAG']:
             raise SystemExit('Bus release does not match requested pin')
         with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
-            f.write('## Qualified native Journey candidate\n\nBus input: `'+bus+'`\n\n```json\n'+json.dumps(m,indent=2,sort_keys=True)+'\n```\n')
+            f.write('## Qualified native Journey candidate\n\n')
+            f.write('Rail input: `'+rail['railRelease']+'` · manifest SHA256: `'+rail['railManifestSHA256']+'`\n\n')
+            f.write('Bus input: `'+bus+'`\n\n```json\n'+json.dumps(m,indent=2,sort_keys=True)+'\n```\n')
         PY
         echo 'changed=true' >> "$GITHUB_OUTPUT"

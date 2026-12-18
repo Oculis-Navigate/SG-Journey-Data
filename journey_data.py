@@ -301,17 +301,33 @@ def compact_json_bytes(raw):
     return re.sub(rb'"(?:[^"\\]|\\.)*"|[ \t\r\n]+',lambda m:m[0] if m[0].startswith(b'"') else b'',raw)
 
 
-def rail_release():
+def rail_asset(tag, name, limit):
+    url = f'https://github.com/{RAIL_REPO}/releases/download/{tag}/{name}'
+    hosts = ('release-assets.githubusercontent.com', 'objects.githubusercontent.com', 'github.com')
+    return get(url, limit, hosts)[0]
+
+
+def latest_rail_manifest(expected_sha=None):
+    # A pin asserts what latest must still be; it never selects a stale tag.
+    if expected_sha is not None:
+        require(isinstance(expected_sha, str) and re.fullmatch('[0-9a-f]{64}', expected_sha),
+                'invalid Rail manifest SHA256')
     data,_=get(RAIL_LATEST,512*1024)
     release=json.loads(data);tag=release.get("tag_name","")
     require(re.fullmatch(r"data-v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]+",tag) and not release.get("draft") and not release.get("prerelease"),"unapproved rail release")
-    base=f"https://github.com/{RAIL_REPO}/releases/download/{tag}/"
-    hosts=("release-assets.githubusercontent.com","objects.githubusercontent.com","github.com")
-    manifest_raw,_=get(base+"manifest.json",128*1024,hosts);manifest=json.loads(manifest_raw)
-    require(tag=="data-v"+manifest["version"],"rail release version mismatch")
+    manifest_raw = rail_asset(tag, 'manifest.json', 128*1024)
+    require(tag == 'data-v' + json.loads(manifest_raw)['version'], 'rail release version mismatch')
+    require(expected_sha is None or sha(manifest_raw)==expected_sha,
+            'latest Rail manifest differs from pin; qualify the current release again')
+    return tag, manifest_raw
+
+
+def rail_release(expected_sha=None):
+    tag, manifest_raw = latest_rail_manifest(expected_sha)
+    manifest=json.loads(manifest_raw)
     assets={}
     for name in ("stage1-stations.json","stage2-exits.geojson"):
-        raw,_=get(base+name,8*1024*1024,hosts)
+        raw = rail_asset(tag, name, 8*1024*1024)
         require(sha(raw)==manifest["asset_sha256"][name],"rail asset digest mismatch")
         assets[name]=raw
     return tag,manifest_raw,assets
@@ -625,7 +641,8 @@ def review_directory(path, previous_manifest=None):
 def build(args, *, native=None):
     require(not args.output.exists(),"output already exists; never overwrite a generation")
     if native is not None:require(not args.sample_pairs and args.rail_archive is None,"native candidate requires complete current sources")
-    tag,manifest_raw,rail_assets=rail_release()
+    tag,manifest_raw,rail_assets=rail_release(getattr(args, 'rail_manifest_sha256', None))
+    print('Verified SG-Rail-Data:', tag, sha(manifest_raw), flush=True)
     if args.rail_archive:
         gtfs=args.rail_archive.read_bytes()
     else:gtfs,_=get(BROKER+"/rail/schedule",16*1024*1024)

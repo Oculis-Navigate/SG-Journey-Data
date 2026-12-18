@@ -129,6 +129,15 @@ def validate_directory(path, *, reader=None, previous=None, replay=False):
         else:j.require(not replay,'Swift reader required for parity replay')
     return m,report
 
+def check_publication_rail(inputs, expected_sha):
+    """Recheck after parity replay, before creating an immutable native tag."""
+    j.require(expected_sha and inputs['railManifestSHA256'] == expected_sha,
+              'native publication requires the qualified Rail manifest SHA256')
+    tag, _ = j.latest_rail_manifest(expected_sha)
+    j.require(inputs['railRelease'] == tag, 'native candidate no longer matches latest Rail')
+    j.rail_window.check_window(inputs.get('railServiceWindow', {}), j.rail_window.today())
+
+
 def previous_release(path):
     if path is None:return None
     m=manifest_header(path/'manifest.json');raw=check_asset(path/'source-manifest.json',m['assets']['source-manifest.json'],MANIFEST_LIMIT);s=json.loads(raw)
@@ -191,6 +200,7 @@ def main():
     b=subs.add_parser('build');b.add_argument('--output',type=pathlib.Path,required=True);b.add_argument('--previous-manifest',type=pathlib.Path,help='Directory with previous native manifest.json and source-manifest.json');b.add_argument('--java',default='java');b.add_argument('--swiftc',default='swiftc');b.add_argument('--port',type=int,default=19121);b.add_argument('--startup-timeout',type=int,default=600);b.add_argument('--radius',type=int,default=500,choices=(300,500,800,1000));b.set_defaults(sample_pairs=0,rail_archive=None,osm=None,otp_jar=None)
     v=subs.add_parser('validate');v.add_argument('directory',type=pathlib.Path);v.add_argument('--previous-manifest',type=pathlib.Path);v.add_argument('--swiftc',default='swiftc');v.add_argument('--for-publication',action='store_true')
     b.add_argument('--bus-tag',help='Pin an SG-Bus-Data lta-v1-<manifest SHA256> release; default: resolve the latest stable release once')
+    b.add_argument('--rail-manifest-sha256',help='Require this exact latest SG-Rail-Data manifest before building')
     c=subs.add_parser('check-reader');c.add_argument('--swiftc',default='swiftc')
     a=p.parse_args()
     try:

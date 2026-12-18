@@ -1,4 +1,6 @@
+import datetime as dt
 import io
+import json
 import os
 import subprocess
 import sys
@@ -9,6 +11,7 @@ from unittest.mock import call, patch
 
 import bus_reference as bus
 import journey_data as j
+import native_journey_data as native
 
 
 TOKEN = 'test-only-release-token'
@@ -58,6 +61,43 @@ class ReleaseLookupTests(unittest.TestCase):
                 self.open.return_value = response()
                 j.get(url, 512)
                 self.assertFalse(self.open.call_args.args[0].has_header('Authorization'))
+
+    def test_rail_pin_checks_exact_latest_bytes_before_assets(self):
+        metadata = b'{"tag_name":"data-v2026.12.26.1"}'
+        assets = {'stage1-stations.json': b'one', 'stage2-exits.geojson': b'two'}
+        manifest = json.dumps({'version': '2026.12.26.1', 'asset_sha256':
+                               {k: j.sha(v) for k, v in assets.items()}}).encode()
+        for pin in ('', '../tag', 'A'*64, '0'*63):
+            with self.assertRaisesRegex(j.BuildError, 'invalid Rail'):
+                j.rail_release(pin)
+        self.open.assert_not_called()
+        self.open.side_effect = [response(metadata), response(manifest + b'\n')]
+        with self.assertRaisesRegex(j.BuildError, 'differs from pin'):
+            j.rail_release(j.sha(manifest))
+        self.assertEqual(self.open.call_count, 2)
+        for pin in (None, j.sha(manifest)):
+            self.open.side_effect = [response(metadata), response(manifest), *map(response, assets.values())]
+            self.assertEqual(j.rail_release(pin), ('data-v2026.12.26.1', manifest, assets))
+
+    def test_publication_rechecks_source_pin_latest_and_expiry_after_parity(self):
+        manifest = b'{"version":"2026.12.17.1"}'
+        pin = j.sha(manifest)
+        inputs = {'railRelease': 'data-v2026.12.17.1', 'railManifestSHA256': pin,
+                  'railServiceWindow': {'effective_until_exclusive': '2026-12-26'}}
+        for wrong in (None, '', 'f'*64):
+            with self.assertRaisesRegex(j.BuildError, 'requires the qualified'):
+                native.check_publication_rail(inputs, wrong)
+        self.open.assert_not_called()
+        self.open.side_effect = [response(b'{"tag_name":"data-v2026.12.26.1"}'),
+                                 response(b'{"version":"2026.12.26.1"}')]
+        with self.assertRaisesRegex(j.BuildError, 'qualify'):
+            native.check_publication_rail(inputs, pin)
+        with patch.object(j.rail_window, 'today', side_effect=[dt.date(2026,12,25), dt.date(2026,12,26)]):
+            self.open.side_effect = [response(b'{"tag_name":"data-v2026.12.17.1"}'), response(manifest)]
+            native.check_publication_rail(inputs, pin)
+            self.open.side_effect = [response(b'{"tag_name":"data-v2026.12.17.1"}'), response(manifest)]
+            with self.assertRaisesRegex(ValueError, 'review the next'):
+                native.check_publication_rail(inputs, pin)
 
     def test_local_build_is_anonymous_without_dedicated_token(self):
         with patch.object(j, '_RELEASE_TOKEN', ''), patch.dict(os.environ, GH_TOKEN=TOKEN, GITHUB_TOKEN=TOKEN):
