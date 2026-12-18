@@ -109,6 +109,8 @@ def validate_directory(path, *, reader=None, previous=None, replay=False):
     m=manifest_header(path/'manifest.json');j.require({p.name for p in path.iterdir()}==set(ASSETS)|{'manifest.json'},'unexpected native assets')
     source=check_asset(path/'source-manifest.json',m['assets']['source-manifest.json'],MANIFEST_LIMIT);graph=check_asset(path/'graph-manifest.json',m['assets']['graph-manifest.json'],MANIFEST_LIMIT)
     s,g=source_binding(m,source,graph)
+    if replay:  # --for-publication must recheck even if a build spanned midnight.
+        j.rail_window.check_window(s['inputs'].get('railServiceWindow', {}), j.rail_window.today())
     for name in j.ASSETS:check_asset(path/name,m['assets'][name],32*1024*1024)
     with tempfile.TemporaryDirectory(prefix='sg-native-validate-') as tmp:
         work=pathlib.Path(tmp);costs=work/'costs';costs.mkdir();(costs/'manifest.json').write_bytes(source)

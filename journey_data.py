@@ -25,6 +25,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import rail_window
 from rail_network import fingerprint_archive, fingerprint_valid, LEGACY_BINDINGS
 import station_timing
 import bus_reference
@@ -314,6 +315,15 @@ def rail_release():
         require(sha(raw)==manifest["asset_sha256"][name],"rail asset digest mismatch")
         assets[name]=raw
     return tag,manifest_raw,assets
+
+
+def prepare_rail(manifest_raw, assets, archive, day):
+    inventory = json.loads(assets['stage1-stations.json'])
+    source = inventory['gtfs']
+    expected = source.get('network_fingerprint') or LEGACY_BINDINGS.get(source.get('source_zip_sha256'))
+    gtfs, window = rail_window.select(archive, inventory, json.loads(manifest_raw), expected, day)
+    nodes, service_date = rail_nodes(manifest_raw, assets, gtfs)
+    return gtfs, nodes, service_date, window
 
 
 def rail_nodes(manifest_raw, assets, gtfs):
@@ -620,10 +630,12 @@ def build(args, *, native=None):
         gtfs=args.rail_archive.read_bytes()
     else:gtfs,_=get(BROKER+"/rail/schedule",16*1024*1024)
     # Fail cheaply on incompatible train inputs before acquiring the Bus pack/graph.
-    rail,service_date=rail_nodes(manifest_raw,rail_assets,gtfs)
+    rail_schedule_sha = sha(gtfs)  # Provenance is always the unmodified LTA ZIP.
+    gtfs,rail,service_date,window = prepare_rail(manifest_raw,rail_assets,gtfs,rail_window.today())
+    if window:
+        print('Rail service window (Asia/Singapore):', window, flush=True)
     station_facts,boarding_options=station_timing.facts(json.loads(rail_assets["stage1-stations.json"]),gtfs)
     rail_network = fingerprint_archive(gtfs)
-    rail_schedule_sha = sha(gtfs)
     # Geometry is stable across schedules. Use a reference noon within the
     # acquired feed's validity for any required graph build.
     with zipfile.ZipFile(io.BytesIO(gtfs)) as z:
@@ -631,6 +643,7 @@ def build(args, *, native=None):
             info = next(csv.DictReader(io.TextIOWrapper(z.open("feed_info.txt"),encoding="utf-8-sig")))
             start = info.get("feed_start_date", "")
             if start: service_date = max(service_date, dt.datetime.strptime(start,"%Y%m%d").date().isoformat())
+    rail_window.check_window(window, dt.date.fromisoformat(service_date))
     bus_tag, bus_meta, bus, grouped, profiles = bus_release(args.bus_tag)
     print('Verified SG-Bus-Data:', bus_tag, bus_meta['busRoutingFingerprint'], flush=True)
     buses=[{"id":"bus:"+s["BusStopCode"],"kind":"bus","stopCode":s["BusStopCode"],"coordinate":coord(s["Latitude"],s["Longitude"])} for s in bus["stops"]]
@@ -640,10 +653,12 @@ def build(args, *, native=None):
     with tempfile.TemporaryDirectory(prefix="sg-journey-build-") as name:
         work=pathlib.Path(name);graph=work/"graph";graph.mkdir()
         osm=args.osm.read_bytes() if args.osm else get(OSM_URL,100*1024*1024)[0]
-        inputs={"builderSHA256":sha(pathlib.Path(__file__).read_bytes()+pathlib.Path(__file__).with_name("rail_network.py").read_bytes()+pathlib.Path(__file__).with_name("station_timing.py").read_bytes()+pathlib.Path(bus_reference.__file__).read_bytes()),"railRelease":tag,"railManifestSHA256":sha(manifest_raw),"railNetworkFingerprint":rail_network,"osmSHA256":sha(osm),"otpSHA256":OTP_SHA,"otpBuildConfigSHA256":sha(canonical(CONFIG)),"walkingRadiusMetres":args.radius,"sampleLimit":args.sample_pairs,"historicalRailArchive":args.rail_archive is not None}
+        inputs={"builderSHA256":sha(pathlib.Path(__file__).read_bytes()+pathlib.Path(__file__).with_name("rail_network.py").read_bytes()+pathlib.Path(rail_window.__file__).read_bytes()+pathlib.Path(__file__).with_name("station_timing.py").read_bytes()+pathlib.Path(bus_reference.__file__).read_bytes()),"railRelease":tag,"railManifestSHA256":sha(manifest_raw),"railNetworkFingerprint":rail_network,"osmSHA256":sha(osm),"otpSHA256":OTP_SHA,"otpBuildConfigSHA256":sha(canonical(CONFIG)),"walkingRadiusMetres":args.radius,"sampleLimit":args.sample_pairs,"historicalRailArchive":args.rail_archive is not None}
         # The graph depends on routing facts, not a renamed stop or reacquisition.
         # Exact release provenance is still hashed into the source manifest below.
         inputs["busRoutingFingerprint"] = bus_meta['busRoutingFingerprint']
+        if window:
+            inputs['railServiceWindow'] = window
         inputs["stationTimingModel"]=station_timing.MODEL
         if native is not None:inputs["nativeWalkingBuilder"]=native.identity
         generation=sha(canonical(inputs))
@@ -726,7 +741,9 @@ def main():
         elif args.command=="review":print(json.dumps(review_directory(args.directory,args.previous_manifest),indent=2,sort_keys=True))
         else:
             m=validate_directory(args.directory)
-            if args.for_publication:require(m["publicationCandidate"],"sample/historical input cannot publish")
+            if args.for_publication:
+                require(m["publicationCandidate"],"sample/historical input cannot publish")
+                rail_window.check_window(m['inputs'].get('railServiceWindow', {}), rail_window.today())
             print("Valid generation",m["generationID"])
     except (BuildError, OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as e:
         ap.exit(1,f"Build stopped: {e}\n")

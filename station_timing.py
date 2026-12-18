@@ -16,7 +16,7 @@ MODEL = {"version": "station-structural-v2", "horizontalDecimetresPerSecond": 12
          "orientationSeconds": 30, "unpaidGateSeconds": 30,
          "separateIslandMinimumSeconds": 150}
 BASIS = "directed-otp-outdoor-and-structural-station-v1"
-LINES = {"NS":"NSL", "EW":"EWL", "CG":"EWL", "CC":"CCL", "NE":"NEL", "DT":"DTL", "TE":"TEL", "BP":"BPLRT", "SK":"SKLRT", "PG":"PGLRT"}
+LINES = {"NS":"NSL", "EW":"EWL", "CG":"EWL", "CC":"CCL", "NE":"NEL", "DT":"DTL", "TE":"TEL", "TEL":"TEL", "BP":"BPLRT", "SK":"SKLRT", "PG":"PGLRT"}
 NAMES = {"NSL": ("nsl", "northsouthline"), "EWL": ("ewl", "eastwestline"), "CCL": ("ccl", "circleline"), "NEL": ("nel", "northeastline"), "DTL": ("dtl", "downtownline"), "TEL": ("tel", "thomsoneastcoastline"), "BPLRT": ("bplrt", "bukitpanjanglrt"), "SKLRT": ("sklrt", "sengkanglrt"), "PGLRT": ("pglrt", "punggollrt")}
 
 
