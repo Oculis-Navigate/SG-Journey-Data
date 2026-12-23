@@ -1,0 +1,51 @@
+name: Dataset maintenance inbox
+on:
+  schedule:
+    - cron: '37 0,6,12,18 * * *' # 08:37, 14:37, 20:37, 02:37 Singapore
+  workflow_dispatch:
+    inputs:
+      notify:
+        type: boolean
+        default: false
+        description: Update maintenance issues after checking the preview
+permissions: {}
+concurrency:
+  group: dataset-maintenance-inbox
+  cancel-in-progress: false
+jobs:
+  watch:
+    if: github.repository == 'Oculis-Navigate/SG-Journey-Data' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check active schedules, release compatibility and outstanding evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTIFY: ${{ github.event_name == 'schedule' || inputs.notify }}
+          DATASET_MAINTAINER: ${{ vars.DATASET_MAINTAINER || 'Oculis-Navigate/dataset-admins' }}
+          BUS_MAINTAINER: ${{ vars.BUS_MAINTAINER }}
+          RAIL_MAINTAINER: ${{ vars.RAIL_MAINTAINER }}
+          JOURNEY_MAINTAINER: ${{ vars.JOURNEY_MAINTAINER }}
+        run: |
+          set -euo pipefail
+          if [[ "$NOTIFY" == true ]]; then
+            python3 -B maintenance_watch.py --notify
+          else
+            python3 -B maintenance_watch.py
+          fi
+      - name: Optional external heartbeat (no dataset or issue content)
+        if: github.event_name == 'schedule'
+        env:
+          PING_ID: ${{ secrets.MAINTENANCE_HEALTHCHECKS_UUID }}
+        run: |
+          set -euo pipefail
+          [[ -n "$PING_ID" ]] || exit 0
+          [[ "$PING_ID" =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ ]] || exit 1
+          curl -fs --max-time 15 --retry 2 --output /dev/null "https://hc-ping.com/$PING_ID"
