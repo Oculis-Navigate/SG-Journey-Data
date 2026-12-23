@@ -37,9 +37,13 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/build-native-candidate
+        id: qualified
         with:
           bus-tag: ${{ inputs.bus_tag }}
           rail-manifest-sha256: ${{ inputs.rail_manifest_sha256 }}
+      - name: New native candidate needs review
+        if: github.event_name == 'schedule' && steps.qualified.outputs.changed == 'true'
+        run: echo 'Candidate differs from the current native release. Review before manual publication.' >> "$GITHUB_STEP_SUMMARY"
       - name: Remove scratch
         if: always()
         run: rm -rf "$RUNNER_TEMP/native-candidate" "$RUNNER_TEMP/native-previous"

@@ -1,5 +1,7 @@
 # SG Journey Data
 
+[Dataset maintenance inbox](MAINTENANCE.md) · [Station walking evidence](walking-evidence.md). Scheduled review of Rail, Journey, LTA, NTU and NUS after activation on `main`. No automatic promotion.
+
 Reproducible preprocessing for Oculis Journey. This repository generates **public network data**, not a routing server, passenger history or official bus timetable. The app keeps the last verified compatible generation and performs route search itself. No R2, database, LTA account key, OneMap account or paid storage is required for this repository.
 
 ## Repository responsibilities

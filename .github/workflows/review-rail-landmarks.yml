@@ -1,0 +1,37 @@
+name: Check Rail landmarks
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'places/rail-landmark-pins.json'
+      - 'places/landmarks/ledger.jsonl'
+      - 'landmark_review.py'
+      - 'landmark_watch.py'
+      - '.github/workflows/review-rail-landmarks.yml'
+permissions:
+  contents: read
+concurrency:
+  group: journey-rail-landmark-check
+  cancel-in-progress: false
+jobs:
+  review:
+    if: github.ref == 'refs/heads/main' && github.repository == 'Oculis-Navigate/SG-Journey-Data'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare stable Rail releases and check expiry (no publication)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d "$RUNNER_TEMP/rail-landmarks.XXXXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          python3 -B landmark_watch.py "$work/check"
+          cat "$work/check/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          git diff --exit-code -- places/landmarks/ledger.jsonl

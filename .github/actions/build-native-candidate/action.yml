@@ -23,9 +23,11 @@ runs:
       with:
         distribution: temurin
         java-version: '25'
-    - shell: bash
+    - name: Verify builder and Swift reader
+      shell: bash
       run: |
         set -euo pipefail
+        trap 'echo "::error title=Journey setup::Builder tests or Swift reader check failed"' ERR
         swiftc --version
         python3 -m unittest discover -s tests -v
         python3 native_journey_data.py check-reader
@@ -35,6 +37,7 @@ runs:
         GH_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
+        trap 'echo "::error title=Journey inputs::Previous native release lookup, download or manifest validation failed"' ERR
         mkdir -p "$RUNNER_TEMP/native-previous"
         tag=$(gh release list --exclude-drafts --limit 100 --json tagName,isPrerelease,publishedAt --jq '[.[] | select(.isPrerelease and (.tagName | startswith("native-")))] | sort_by(.publishedAt) | last | .tagName // ""')
         if [[ -n "$tag" ]]; then
@@ -71,6 +74,7 @@ runs:
           build+=(--previous-manifest "$RUNNER_TEMP/native-previous")
           validate+=(--previous-manifest "$RUNNER_TEMP/native-previous")
         fi
+        trap 'echo "::error title=Journey qualification::Candidate generation failed; inspect phase annotation or job log"' ERR
         python3 native_journey_data.py "${build[@]}"
         unset JOURNEY_RELEASE_TOKEN
         if [[ ! -d "$RUNNER_TEMP/native-candidate" ]]; then
@@ -78,6 +82,7 @@ runs:
           echo 'Compatible native source generation unchanged.' >> "$GITHUB_STEP_SUMMARY"
           exit 0
         fi
+        trap 'echo "::error title=Journey qualification::Candidate revalidation or pin check failed"' ERR
         python3 native_journey_data.py "${validate[@]}"
         python3 - <<'PY'
         import json,os,pathlib
