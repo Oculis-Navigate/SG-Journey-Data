@@ -43,6 +43,7 @@ class Check:
     workflow: str
     hours: int
     action: str
+    scheduled_from: datetime | None = None
 
     @property
     def link(self):
@@ -53,7 +54,9 @@ CHECKS = (
     Check('Rail', RAIL, 'watch-infrastructure.yml', 36, 'Review station revisions, exits and operator notices in Rail.'),
     Check('Journey', HOME, 'build-native-data.yml', 192, 'Inspect candidate qualification and ON_DEVICE_AUTO_BUILD.'),
     Check('Journey', HOME, 'review-rail-landmarks.yml', 6, 'Check the landmark ledger, Rail lineage and expiry.'),
-    Check('LTA', BUS, 'build-lta.yml', 108, 'Compare the read-only LTA acquisition with the stable catalogue.'),
+    # Bus PR #16 added a cron to an older, previously manual-only workflow.
+    Check('LTA', BUS, 'build-lta.yml', 108, 'Compare the read-only LTA acquisition with the stable catalogue.',
+          scheduled_from=datetime(2026, 12, 23, 12, 20, 37, tzinfo=UTC)),
     Check('NTU', BUS, 'build-ntu.yml', 36, 'Inspect the Omnibus source and dated Grey service; compare before accepting.'),
     Check('NUS', BUS, 'check-nus-calendar.yml', 0, 'Review NUS academic dates and MOM holiday coverage.'),
     Check('Monitoring', BUS, 'watch-inbox.yml', 36, 'Restore the independent check on this inbox.'),
@@ -93,6 +96,14 @@ def status(check, workflow, runs, now):
             break
         if now - created > timedelta(hours=2):
             return 'stalled for over two hours'
+    if not previous and check.hours:
+        # Only the first gap gets grace. An edit, manual dispatch or re-enable
+        # must not reset the timer or mask an actual failed or stalled run.
+        started = instant(workflow['created_at'])
+        if check.scheduled_from:
+            started = max(started, check.scheduled_from)
+        if due < started:
+            return None
     if not previous or instant(previous['created_at']) < due:
         return 'missing or overdue scheduled run'
     result = previous['conclusion']
@@ -122,6 +133,9 @@ def scheduled(check, workflows, now, published=None):
         link = f"https://github.com/{check.repo}/actions/runs/{int(last['id'])}"
     if state:
         return [f'- [{check.workflow}]({link}): **{state}**. {check.action}']
+    if last is None:
+        print(f'{check.workflow}: awaiting first scheduled check; not yet due.', flush=True)
+        return []
     if check.workflow == 'build-native-data.yml':
         jobs = api(HOME, f"actions/runs/{int(last['id'])}/jobs")['jobs']
         job, = (x for x in jobs if x['name'] == 'Native graph and full transfer parity (read only)')

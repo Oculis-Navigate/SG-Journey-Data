@@ -34,6 +34,30 @@ class ScheduleTests(unittest.TestCase):
         with self.assertRaises(m.j.BuildError):
             m.status(c, WORKFLOW, [dict(run(), event='workflow_dispatch')], NOW)
 
+    def test_new_monitors_wait_only_for_first_scheduled_run(self):
+        created = dict(WORKFLOW, created_at=NOW.isoformat())
+        for key in ('watch-infrastructure.yml', 'review-rail-landmarks.yml', 'watch-inbox.yml', 'build-native-data.yml'):
+            c = CHECK[key]
+            entry = dict(created, path='.github/workflows/' + key)
+            due = NOW + timedelta(hours=c.hours)
+            with self.subTest(workflow=key), patch.object(m, 'api', return_value={'workflow_runs': []}) as api:
+                self.assertEqual(m.scheduled(c, [entry], due - timedelta(seconds=1)), [])
+                api.assert_called_once()
+                self.assertIn('overdue', m.status(c, dict(entry, updated_at=due.isoformat()), [], due))
+                self.assertIn('disabled', m.status(c, dict(entry, state='disabled_manually'), [], NOW))
+        c = CHECK['review-rail-landmarks.yml']
+        later = NOW + timedelta(hours=4)
+        self.assertEqual(m.status(c, created, [run(1, 'failure', later)], later), 'failure')
+        self.assertIn('stalled', m.status(c, created, [run(3, None, later)], later))
+
+    def test_first_lta_comparison_starts_at_schedule_rollout_not_file_creation(self):
+        c = CHECK['build-lta.yml']
+        start = c.scheduled_from
+        self.assertIsNone(m.status(c, WORKFLOW, [], start + timedelta(hours=1)))
+        self.assertIn('overdue', m.status(c, WORKFLOW, [], start + timedelta(hours=c.hours)))
+        self.assertEqual(m.status(c, WORKFLOW, [run(1, 'failure', start + timedelta(hours=3))],
+                                  start + timedelta(hours=3)), 'failure')
+
     def test_quarterly_rollover_and_first_run_grace(self):
         c = CHECK['check-nus-calendar.yml']
         self.assertIsNone(m.status(c, WORKFLOW, [], NOW))
