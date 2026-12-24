@@ -115,6 +115,10 @@ Build rules:
 2. Run **Build On-Device Journey Data** with `publish=false`. Check the Rail tag and SHA256 of the exact `manifest.json` bytes, Bus tag, coverage and reader parity. The optional `rail_manifest_sha256` input (local native build: `--rail-manifest-sha256`) asserts the expected latest release, never selects a historical tag.
 3. After review, dispatch with `publish=true`, the same Bus tag and the **required** 64-character lowercase Rail digest from the qualification summary. The workflow checks the pin before building, against the candidate's bound source inputs, and against `latest` again after parity replay. Requalify if Rail changed. This checks the input identity, not proof of human review or a guarantee that other sources have not changed.
 
+### 24 December 2026 · TE label correction
+
+The 18 December collection for the eastern opening uses both `TEL` and `TE`; the 24 December broker feed uses `TE`. A one-way equivalence for that reviewed inventory and the exact corrected network is implemented in `rail_network.binding_for_reference` and in Oculis. Raw v1 hashes stay distinct. All 1,233 stops match exactly. Changing only the 58 `TEL` memberships to `TE` reproduces all 442 unique current memberships. The 6,014 extension platform calls (trip, stop, arrival and departure) match. Other calendars and trips differ; keep the real ZIP digest, dates and service checks. This is not a general line alias, a new station approval or authority to publish early. Requalify against the promoted manifest before publication, not a local candidate.
+
 ### Rail service window (Singapore)
 
 An optional `effective_from` in the verified Rail manifest applies to the entire release. It must match the reviewed service day. Absence preserves the immediate-publication contract; the version and collection date do not set activation. Build and publication use `Asia/Singapore`, not runner-local time. Neither can advance an opening.

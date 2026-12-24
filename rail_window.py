@@ -6,7 +6,7 @@ import re
 import zipfile
 from zoneinfo import ZoneInfo
 
-from rail_network import fingerprint_archive, text
+from rail_network import binding_for_reference, fingerprint_archive, text
 
 
 def today():
@@ -103,7 +103,8 @@ def select(raw, inventory, manifest, expected, day):
             raise ValueError('effective_from differs from reviewed service day')
     # This validates the complete original ZIP, including foreign keys and
     # duplicate identities, before any projection. Never infer a legacy hash.
-    if expected is None or fingerprint_archive(raw) == expected:
+    reviewed = inventory.get('gtfs', {}).get('source_zip_sha256')
+    if expected is None or binding_for_reference(reviewed, expected, fingerprint_archive(raw)) == expected:
         return raw, window
     codes = {code for station in inventory['stations'] for match in station['gtfs_matches'] for code in match['codes']}
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:

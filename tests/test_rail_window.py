@@ -39,6 +39,28 @@ def archive(tables):
 
 
 class RailWindowTests(unittest.TestCase):
+    def test_opening_te_spelling_preserves_raw_zip_and_date_gate(self):
+        from unittest.mock import patch
+        from rail_network import binding_for_reference as bind
+        archive_id = '4597ddbe23e7c661df533f5c2c8974dc9c06ede1da0b1c1f9e07225c97bfdef0'
+        expected = 'rail-network-v1:a68af7b2f488390d14b303f913c1a542975aab0ed5082a711106a8e923e6bddd'
+        current = 'rail-network-v1:86c6657248a829765aebadb9957e899b470a805b769a3a912ce23c603e79ebd2'
+        other = 'rail-network-v1:' + 'b' * 64
+        self.assertEqual(bind(archive_id, expected, current), expected)
+        for a, b, c in [('a' * 64, expected, current), (archive_id, other, current),
+                        (archive_id, expected, other), (archive_id, current, expected)]:
+            self.assertEqual(bind(a, b, c), c)
+        manifest = {'effective_from': OPENING.isoformat(), 'service_date': OPENING.isoformat()}
+        inventory = {**INVENTORY, 'gtfs': {'source_zip_sha256': archive_id}}
+        raw = archive(feed(False))
+        with patch.object(window, 'fingerprint_archive', return_value=current):
+            with self.assertRaisesRegex(ValueError, 'not effective'):
+                window.select(raw, inventory, manifest, expected, EVE)
+            self.assertEqual(window.select(raw, inventory, manifest, expected, OPENING),
+                             (raw, {'effective_from': OPENING.isoformat()}))
+            with self.assertRaisesRegex(ValueError, 'without a new station family'):
+                window.select(raw, INVENTORY, manifest, expected, OPENING)
+
     def setUp(self):
         self.reviewed = fingerprint_archive(archive(feed(False)))
         self.tables = feed()

@@ -20,6 +20,17 @@ LEGACY_BINDINGS = {
 }
 
 
+def binding_for_reference(reviewed_zip, expected, observed):
+    """Bind the verified TE label correction only; never rewrite a raw v1 hash."""
+    # 24 Dec: identical 1,233 stops, with all and only 58 TEL memberships
+    # spelled TE (54 already also had TE). No other stop/line/type changes.
+    if (reviewed_zip == '4597ddbe23e7c661df533f5c2c8974dc9c06ede1da0b1c1f9e07225c97bfdef0'
+            and expected == 'rail-network-v1:a68af7b2f488390d14b303f913c1a542975aab0ed5082a711106a8e923e6bddd'
+            and observed == 'rail-network-v1:86c6657248a829765aebadb9957e899b470a805b769a3a912ce23c603e79ebd2'):
+        return expected
+    return observed
+
+
 def fingerprint_valid(value):
     return isinstance(value, str) and re.fullmatch(ALGORITHM + r":[0-9a-f]{64}", value) is not None
 
