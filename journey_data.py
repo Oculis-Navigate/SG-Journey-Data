@@ -26,7 +26,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 import rail_window
-from rail_network import fingerprint_archive, fingerprint_valid, LEGACY_BINDINGS
+from rail_network import binding_for_reference, fingerprint_archive, fingerprint_valid, LEGACY_BINDINGS
 import station_timing
 import bus_reference
 
@@ -348,7 +348,7 @@ def rail_nodes(manifest_raw, assets, gtfs):
     reviewed_sha = inventory["gtfs"].get("source_zip_sha256")
     legacy = LEGACY_BINDINGS.get(reviewed_sha)
     expected = inventory["gtfs"].get("network_fingerprint") or legacy
-    network = fingerprint_archive(gtfs)
+    network = binding_for_reference(reviewed_sha, expected, fingerprint_archive(gtfs))
     require(expected is None or (fingerprint_valid(expected) and (legacy is None or legacy==expected)),"invalid reviewed network fingerprint")
     require(network==expected if expected is not None else reviewed_sha==sha(gtfs),"GTFS physical network differs from reviewed SG-Rail-Data aliases; retain last compatible generation")
     meta=geo["metadata"]
@@ -652,7 +652,11 @@ def build(args, *, native=None):
     if window:
         print('Rail service window (Asia/Singapore):', window, flush=True)
     station_facts,boarding_options=station_timing.facts(json.loads(rail_assets["stage1-stations.json"]),gtfs)
-    rail_network = fingerprint_archive(gtfs)
+    rail_source = json.loads(rail_assets['stage1-stations.json']).get('gtfs', {})
+    observed = fingerprint_archive(gtfs)
+    rail_network = binding_for_reference(rail_source.get('source_zip_sha256'), rail_source.get('network_fingerprint'), observed)
+    if observed != rail_network:
+        print('Verified TE label correction:', observed, 'bound to', rail_network, flush=True)
     # Geometry is stable across schedules. Use a reference noon within the
     # acquired feed's validity for any required graph build.
     with zipfile.ZipFile(io.BytesIO(gtfs)) as z:
